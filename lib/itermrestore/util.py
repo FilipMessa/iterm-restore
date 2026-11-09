@@ -43,6 +43,7 @@ class Paths:
         self.codex_cache = os.path.join(self.state_dir, "codex-cache.json")
         self.guard = os.path.join(self.state_dir, "guard.json")
         self.restored = os.path.join(self.state_dir, "restored.json")
+        self.health = os.path.join(self.state_dir, "health.json")
         self.lock = os.path.join(self.state_dir, "lock")
 
     def log_file(self, name: str) -> str:

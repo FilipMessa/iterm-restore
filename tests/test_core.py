@@ -13,7 +13,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 
-from itermrestore import agents, iterm, procs, restore, snapshot  # noqa: E402
+from itermrestore import agents, iterm, procs, restore, service, snapshot  # noqa: E402
 from itermrestore.util import Paths, atomic_write_json, load_json  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
@@ -470,10 +470,107 @@ class TestAppleScript(unittest.TestCase):
 class TestTemplates(unittest.TestCase):
     def test_no_hardcoded_home(self):
         root = os.path.dirname(HERE)
-        for rel in ("launchd/snapshot.plist.template", "launchd/restore.plist.template", "install.sh",
+        for rel in ("launchd/snapshot.plist.template", "launchd/restore.plist.template", "launchd/menubar.plist.template", "install.sh",
                     "uninstall.sh"):
             with open(os.path.join(root, rel)) as f:
                 self.assertNotIn("/Users/filip", f.read(), rel)
+
+
+class ServiceTests(unittest.TestCase):
+    NO_RESTORE = {"title": "No Sessions to Restore", "enabled": False}
+
+    def vm(self, enabled=True, health=None, running=True, snap=None, wake=None, now=10000.0):
+        return service.view_model(enabled, health, running, snap, self.NO_RESTORE, wake, now, "/log")
+
+    def snap(self, saved_at=9990.0):
+        return {"saved_at": saved_at, "windows": [{"tabs": [{"panes": [{"kind": "claude"}]}]}]}
+
+    def test_parse_disabled(self):
+        out = '\t"local.iterm-restore.snapshot" => disabled\n\t"com.other" => enabled\n'
+        self.assertTrue(service.is_disabled(out, "local.iterm-restore.snapshot"))
+        self.assertFalse(service.is_disabled(out, "com.other"))
+        self.assertFalse(service.is_disabled(out, "missing"))
+        self.assertTrue(service.is_disabled('"a" => true', "a"))
+
+    def fake_runner(self, loaded=False):
+        calls = []
+
+        def runner(cmd):
+            calls.append(cmd[1:])
+            return (0 if cmd[1] != "print" or loaded else 113), "", ""
+        return calls, runner
+
+    def test_turn_off_survives_restart(self):
+        calls, runner = self.fake_runner()
+        self.assertEqual(service.set_enabled(False, "/agents", runner), [])
+        verbs = [c[0] for c in calls]
+        self.assertEqual(verbs.count("disable"), 2)
+        self.assertEqual(verbs.count("bootout"), 2)
+
+    def test_turn_on_does_not_load_restore_agent(self):
+        calls, runner = self.fake_runner()
+        self.assertEqual(service.set_enabled(True, "/agents", runner), [])
+        self.assertEqual([c[0] for c in calls].count("enable"), 2)
+        boots = [c for c in calls if c[0] == "bootstrap"]
+        self.assertEqual(len(boots), 1)
+        self.assertTrue(boots[0][2].endswith("local.iterm-restore.snapshot.plist"))
+
+    def test_on_state(self):
+        v = self.vm(health={"ok_at": 9990.0}, snap=self.snap())
+        self.assertEqual((v["state"], v["toggle_title"], v["toggle_command"]), ("on", "Turn Off", "--turn-off"))
+        self.assertIn("just now", v["detail"])
+        self.assertIn("1 session in 1 window", v["detail"])
+
+    def test_off_wins_over_problems(self):
+        v = self.vm(enabled=False, health={"error_code": -1743})
+        self.assertEqual((v["state"], v["toggle_title"]), ("off", "Turn On"))
+        self.assertIsNone(v["fix"])
+
+    def test_permission_offers_fix(self):
+        v = self.vm(health={"error_code": -1743})
+        self.assertEqual(v["state"], "attention")
+        self.assertIn("Privacy_Automation", v["fix"]["url"])
+
+    def test_stale_only_while_iterm_open_and_awake(self):
+        old = {"ok_at": 1000.0}
+        self.assertEqual(self.vm(health=old)["headline"], "Saving Has Stopped")
+        self.assertEqual(self.vm(health=old, running=False)["state"], "on")
+        self.assertEqual(self.vm(health=old, wake=9950.0)["state"], "on")
+
+    def test_failure_without_any_good_run_is_reported(self):
+        failing = {"error_code": -1712, "error_since": 1000.0}
+        self.assertEqual(self.vm(health=failing)["state"], "attention")
+        self.assertEqual(self.vm(health=dict(failing, error_since=9990.0))["state"], "on")
+
+    def test_turn_on_does_not_auto_restore_old_sessions(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        paths = Paths(tmp)
+        old = {"version": snapshot.SNAPSHOT_VERSION, "saved_at": 100.0, "iterm": {"pid": 1, "lstart": "x"},
+               "windows": [{"tabs": [{"panes": [{"kind": "claude", "id": "a"}]}]}]}
+        atomic_write_json(paths.snapshot, old)
+        atomic_write_json(paths.health, {"error_code": -1743})
+        src = snapshot.normalize(load_json(paths.snapshot))
+        self.assertTrue(restore.auto_decision(src, 200.0, snapshot.restored_key(paths))[0])
+        service.prepare_turn_on(paths, None, 300.0)
+        self.assertFalse(restore.auto_decision(src, 200.0, snapshot.restored_key(paths))[0])
+        self.assertEqual(load_json(paths.health), {"ok_at": 300.0})
+
+    def test_ago_is_coarse(self):
+        self.assertEqual(service.ago(30), "just now")
+        self.assertEqual(service.ago(180), "3 min ago")
+        self.assertEqual(service.ago(7200), "2 h ago")
+
+    def test_restore_view(self):
+        counts = {"windows": 2, "tabs": 3, "resume": 3, "picker": 1, "cd": 0, "skip-running": 0}
+        v = service.restore_view({"saved_at": 1.0}, "/s.json", counts)
+        self.assertTrue(v["enabled"])
+        self.assertEqual(v["message"], "Restore 4 sessions?")
+        self.assertEqual(v["source"], "/s.json")
+        self.assertEqual(v["key"], snapshot.snapshot_key({"saved_at": 1.0}))
+        none = dict(counts, tabs=0, resume=0, picker=0)
+        self.assertFalse(service.restore_view({"saved_at": 1.0}, "/s.json", none)["enabled"])
+        self.assertFalse(service.restore_view(None, None, None)["enabled"])
 
 
 if __name__ == "__main__":

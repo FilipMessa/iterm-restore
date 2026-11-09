@@ -45,7 +45,7 @@ esac
 say "Project:   $PROJECT_DIR"
 say "Binaries:  $BIN_DIR"
 say "State:     $STATE_DIR"
-say "Agents:    $AGENTS_DIR/$LABEL_PREFIX.{snapshot,restore}.plist"
+say "Agents:    $AGENTS_DIR/$LABEL_PREFIX.{snapshot,restore,menubar}.plist"
 if [ "$DRY_RUN" -eq 1 ]; then say "(dry-run: nothing will be changed)"; fi
 
 # --- directories --------------------------------------------------------------
@@ -98,10 +98,69 @@ for kind in snapshot restore; do
   fi
   run cp "$out" "$dst"
   run chmod 644 "$dst"
+  if grep -Eq "\"$label\" => (disabled|true)" <<<"$(launchctl print-disabled "$GUI_DOMAIN" 2>/dev/null || true)"; then
+    say "  = $label is turned off, not loading it"
+    continue
+  fi
   # RunAtLoad of the restore agent is safe: it only acts after a reboot, once per snapshot,
   # and skips sessions that are already running.
   run launchctl bootstrap "$GUI_DOMAIN" "$dst"
 done
+
+# --- menu bar app -----------------------------------------------------------------
+say "4) Menu bar app"
+APP_DIR="$HOME/Applications/iTerm Restore.app"
+APP_EXECUTABLE="$APP_DIR/Contents/MacOS/iterm-restore-menubar"
+APP_ID="local.iterm-restore.menubar"
+MENUBAR_LABEL="$LABEL_PREFIX.menubar"
+
+ours_or_absent() {
+  [ ! -e "$APP_DIR" ] || [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_DIR/Contents/Info.plist" 2>/dev/null)" = "$APP_ID" ]
+}
+
+build_app() {
+  local stage="$TMP_DIR/iTerm Restore.app"
+  run mkdir -p "$stage/Contents/MacOS" "$HOME/Applications" &&
+    run cp "$PROJECT_DIR/menubar/Info.plist" "$stage/Contents/Info.plist" &&
+    run swiftc -O -framework AppKit "$PROJECT_DIR/menubar/main.swift" -o "$stage/Contents/MacOS/iterm-restore-menubar" &&
+    run codesign --force --sign - "$stage" &&
+    run rm -rf "$APP_DIR" &&
+    run mv "$stage" "$APP_DIR"
+}
+
+if ! command -v swiftc >/dev/null 2>&1; then
+  say "  ! swiftc not found, skipping the menu bar app (install Xcode Command Line Tools and run this again)"
+elif ! ours_or_absent; then
+  say "  ! $APP_DIR exists and is not ours, leaving it and skipping the menu bar app"
+else
+  needs_build=0
+  if [ ! -x "$APP_EXECUTABLE" ] || [ "$PROJECT_DIR/menubar/main.swift" -nt "$APP_EXECUTABLE" ] \
+     || [ "$PROJECT_DIR/menubar/Info.plist" -nt "$APP_EXECUTABLE" ]; then
+    needs_build=1
+  fi
+  dst="$AGENTS_DIR/$MENUBAR_LABEL.plist"
+  out="$TMP_DIR/$MENUBAR_LABEL.plist"
+  sed -e "s|@LABEL_PREFIX@|$LABEL_PREFIX|g" \
+      -e "s|@APP_EXECUTABLE@|$APP_EXECUTABLE|g" \
+      -e "s|@STATE_DIR@|$STATE_DIR|g" "$PROJECT_DIR/launchd/menubar.plist.template" > "$out"
+  plutil -lint "$out" >/dev/null || { say "Generated plist is invalid: $out" >&2; exit 1; }
+  loaded=0
+  launchctl print "$GUI_DOMAIN/$MENUBAR_LABEL" >/dev/null 2>&1 && loaded=1
+  if [ "$needs_build" -eq 0 ] && [ -f "$dst" ] && cmp -s "$out" "$dst" && [ "$loaded" -eq 1 ]; then
+    say "  = menu bar app is up to date and loaded"
+  else
+    if [ "$loaded" -eq 1 ]; then
+      run launchctl bootout "$GUI_DOMAIN/$MENUBAR_LABEL" || true
+    fi
+    if [ "$needs_build" -eq 0 ] || build_app; then
+      run cp "$out" "$dst"
+      run chmod 644 "$dst"
+      run launchctl bootstrap "$GUI_DOMAIN" "$dst"
+    else
+      say "  ! could not build the menu bar app, continuing without it"
+    fi
+  fi
+fi
 
 say ""
 say "Done. Next steps (see README.md):"

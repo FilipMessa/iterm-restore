@@ -36,8 +36,9 @@ run() {
 if [ "$DRY_RUN" -eq 1 ]; then say "(dry-run: nothing will be changed)"; fi
 
 say "1) LaunchAgents"
-for kind in snapshot restore; do
+for kind in snapshot restore menubar; do
   label="$LABEL_PREFIX.$kind"
+  run launchctl enable "$GUI_DOMAIN/$label" || true  # clear a Turn Off override
   if launchctl print "$GUI_DOMAIN/$label" >/dev/null 2>&1; then
     run launchctl bootout "$GUI_DOMAIN/$label" || true
   else
@@ -50,6 +51,15 @@ for kind in snapshot restore; do
     say "  = $plist does not exist"
   fi
 done
+
+APP_DIR="$HOME/Applications/iTerm Restore.app"
+if [ -d "$APP_DIR" ]; then
+  if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_DIR/Contents/Info.plist" 2>/dev/null)" = "local.iterm-restore.menubar" ]; then
+    run rm -rf "$APP_DIR"
+  else
+    say "  ! $APP_DIR is not ours, leaving it"
+  fi
+fi
 
 say "2) Symlinks"
 for name in iterm-snapshot iterm-restore; do

@@ -83,6 +83,7 @@ dependencies.
    - loads them with `launchctl bootstrap gui/$(id -u) …`. The restore agent runs on load, but it
      opens nothing unless there has been a restart since the last snapshot, and it skips running
      sessions.
+   - builds `~/Applications/iTerm Restore.app` and starts it at login (see [Menu bar](#menu-bar)).
 
 4. **Grant Automation permission once.** The LaunchAgent controls iTerm through Apple Events, and
    macOS asks for permission one time. Trigger the prompt manually:
@@ -99,7 +100,7 @@ dependencies.
 5. **Verify that it runs:**
 
    ```sh
-   launchctl list | grep iterm-restore              # two lines: …snapshot and …restore
+   launchctl list | grep iterm-restore              # three lines: …snapshot, …restore, …menubar
    tail ~/.local/state/iterm-restore/snapshot.log   # "snapshot: N windows, written:K-agents"
    iterm-restore --list                             # saved snapshots
    iterm-restore --dry-run                          # what would be restored
@@ -122,10 +123,32 @@ iterm-snapshot --print        # current state as JSON, saves nothing
 `iterm-restore --auto` is the LaunchAgent mode. `--startup-delay` sets its pause before restoring
 (default 5 s).
 
+`iterm-restore --turn-off` stops saving and automatic restore, also after a restart.
+`iterm-restore --turn-on` starts them again. Sessions saved before turning on do not reopen
+automatically, but a manual restore can still open them.
+
 Restore is idempotent. A session that is already running is skipped (Claude by
 `~/.claude/sessions/*.json` with a live PID, Codex by its processes). A tab or window whose agents
 are all still running, with nothing to restore, is not opened. An ID that appears several times in
 a snapshot is restored once, and the other occurrences only get a `cd`.
+
+## Menu bar
+
+`install.sh` builds a small native app, `~/Applications/iTerm Restore.app`, and starts it at login.
+It needs `swiftc` from the Xcode Command Line Tools. Without it, the install skips only the app.
+
+| Icon | Meaning |
+|---|---|
+| Stack of windows | On, sessions are being saved |
+| Stack with a slash | Off, nothing is saved and nothing reopens automatically |
+| Warning triangle | Needs attention, the menu says why and how to fix it |
+
+- **Turn Off / Turn On** applies immediately and stays that way after a restart. Turning off keeps
+  existing snapshots.
+- **Restore N Sessions…** asks for confirmation and opens only sessions that are not running. The
+  first use asks once for permission to control iTerm, this time for the app itself.
+- **Quit Menu Bar App** only removes the icon. Saving continues. To get the icon back, open
+  iTerm Restore from Spotlight or log in again.
 
 ## How it works
 
@@ -139,6 +162,7 @@ State lives in `~/.local/state/iterm-restore/`:
 | `codex-cache.json` | Cache of Codex IDs by (PID, process start time) |
 | `restored.json` | Which snapshot was already restored, so automatic restore does not run twice |
 | `guard.json` | State of the protection against overwriting with an empty snapshot |
+| `health.json` | Result of the last snapshot run, read by the menu bar app |
 | `snapshot.log`, `restore.log`, `launchd-*.log` | Logs |
 
 - **Rotation:** when a snapshot detects a different iTerm instance (different PID or start time) and
@@ -187,7 +211,7 @@ State lives in `~/.local/state/iterm-restore/`:
 ```sh
 cd ~/projects/iterm-restore
 ./uninstall.sh --dry-run     # show what would happen
-./uninstall.sh               # boot out the agents, delete plists and our symlinks, keep state
+./uninstall.sh               # boot out the agents, delete plists, the app, and our symlinks, keep state
 ./uninstall.sh --purge       # also delete ~/.local/state/iterm-restore (snapshots, logs)
 ```
 

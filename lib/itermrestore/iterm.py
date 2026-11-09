@@ -63,7 +63,7 @@ class AppleScriptError(Exception):
 
 
 AUTOMATION_HELP = ("Automation permission is missing (error -1743). Grant it in System Settings -> "
-                   "Privacy & Security -> Automation: for the process that runs the script (Terminal/iTerm, "
+                   "Privacy & Security -> Automation: for the process that runs the script (Terminal/iTerm, iTerm Restore, "
                    "or python3/osascript for the LaunchAgent), enable iTerm.")
 
 

@@ -12,6 +12,8 @@ from .util import Paths, atomic_write_json, claude_sessions_dir, codex_home, loa
     state_lock
 
 OLD_BEFORE_BOOT_WARN = 3600  # s
+EXIT_PERMISSION = 6  # read by menubar/main.swift
+EXIT_SOURCE_CHANGED = 7
 
 
 # ---------------------------------------------------------------------------
@@ -288,12 +290,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--ignore-running", action="store_true",
                     help="with --dry-run only: show the plan as if nothing were running (e.g. after a reboot)")
     ap.add_argument("--verbose", "-v", action="store_true", help="details (with --dry-run, also the AppleScript)")
+    ap.add_argument("--expect-key", metavar="KEY", help="refuse to restore unless the source is this snapshot")
+    ap.add_argument("--status-json", action="store_true", help="print the status used by the menu bar app")
+    ap.add_argument("--turn-off", action="store_true", help="stop saving and restoring, also after a restart")
+    ap.add_argument("--turn-on", action="store_true", help="start saving and restoring again")
     args = ap.parse_args(argv)
     if args.ignore_running and not args.dry_run:
         ap.error("--ignore-running is only allowed with --dry-run")
 
     paths = Paths()
     setup_logging("restore", paths, args.verbose)
+    if args.status_json or args.turn_on or args.turn_off:
+        from . import service  # imported here because service builds on this module
+        return service.main(paths, args.turn_on, args.turn_off)
     if args.list:
         return cmd_list(paths)
 
@@ -312,6 +321,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("No snapshot found to restore (%s)." % paths.state_dir)
         log.info("no snapshot to restore")
         return 0
+
+    if args.expect_key and snap_mod.snapshot_key(src) != args.expect_key:
+        print("The saved sessions changed. Open the menu and try again.", file=sys.stderr)
+        log.info("restore refused: %s is no longer the confirmed snapshot", src_path)
+        return EXIT_SOURCE_CHANGED
 
     if args.auto:
         ok, reason = auto_decision(src, boot, (load_json(paths.restored) or {}).get("key"))
@@ -371,9 +385,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 print("AppleScript error: %s" % e, file=sys.stderr)
             log.error("restore aborted: %s", e)
-            return 4
+            return EXIT_PERMISSION if e.code == -1743 else 4
         atomic_write_json(paths.restored, {"key": snap_mod.snapshot_key(src), "source": src_path,
                                            "at": time.time(), "tabs": opened, "errors": errors})
     print("Done: %d tabs opened, %d errors." % (opened, errors))
     log.info("restore done: %d tabs, %d errors", opened, errors)
+    if errors:
+        print("%d tabs could not be opened. Details: %s" % (errors, paths.log_file("restore")), file=sys.stderr)
     return 0 if errors == 0 else 5
