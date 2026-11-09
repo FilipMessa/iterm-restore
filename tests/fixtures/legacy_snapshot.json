@@ -1,0 +1,36 @@
+{
+ "saved_at": 1794243009.0,
+ "windows": [
+  [
+   [
+    {
+     "cwd": "/p/a",
+     "kind": "claude",
+     "id": "6c89eae4-9186-4cf9-b057-7af39f77f7a9"
+    }
+   ],
+   [
+    {
+     "cwd": "/p/a",
+     "kind": "claude",
+     "id": "6c89eae4-9186-4cf9-b057-7af39f77f7a9"
+    }
+   ]
+  ],
+  [
+   [
+    {
+     "cwd": "/p/t",
+     "kind": "codex",
+     "id": "01a1587f-a6aa-7e73-b07a-4c56079d7bb6"
+    }
+   ],
+   [
+    {
+     "cwd": "/p/w",
+     "kind": "shell"
+    }
+   ]
+  ]
+ ]
+}

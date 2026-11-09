@@ -1,0 +1,12 @@
+15376 S    ??       Thu Sep  3 16:09:31 2026     /Applications/iTerm.app/Contents/MacOS/iTerm2
+15379 S    ??       Thu Sep  3 16:09:32 2026     /Users/u/Library/Application Support/iTerm2/iTermServer-3.6.11 /Users/u/Library/Application Support/iTerm2/iterm2-daemon-1.socket
+  772 Ss   ttys004  Tue Oct 20 10:48:40 2026     /usr/bin/login -fpl u /Applications/iTerm.app/Contents/MacOS/ShellLauncher --launch_shell
+  774 S    ttys004  Tue Oct 20 10:48:40 2026     -zsh
+ 1394 S+   ttys004  Tue Oct 20 10:48:41 2026     codex
+ 2468 S+   ttys003  Wed Nov  4 08:38:18 2026     claude
+26167 S    ttys003  Wed Nov  4 08:38:10 2026     -zsh
+54970 S+   ttys010  Mon Nov  9 10:00:00 2026     claude
+60092 S+   ttys010  Mon Nov  9 17:59:00 2026     caffeinate -i -t 300
+16631 S+   ttys008  Mon Nov  9 09:00:00 2026     -zsh
+15769 S    ??       Fri Nov  6 06:54:36 2026     /Users/u/.local/bin/claude daemon run --origin transient
+14390 S    ??       Fri Nov  6 06:49:00 2026     /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.code_mode_host=true app-server --analytics-default-enabled

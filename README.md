@@ -1,0 +1,217 @@
+# iterm-restore
+
+After a Mac restart (or after quitting iTerm2), iterm-restore reopens your iTerm2 windows and tabs,
+changes each one to the correct directory, and resumes the exact **Claude Code**
+(`claude --resume <id>`) or **Codex** (`codex resume <id>`) conversation. It does not use "the last
+session in this directory", so it works when several sessions run in one directory.
+
+Requires macOS, iTerm2, and the system Python 3.9+ (`/usr/bin/python3`). There are no pip
+dependencies.
+
+## What it does
+
+- **`iterm-snapshot`** (LaunchAgent, every 60 s) uses AppleScript to read iTerm2 windows, tabs, and
+  panes, including `bounds`, the current tab, custom tab titles, and profiles. For each pane it
+  finds the processes on the tty (`ps`), the working directory (`lsof`), and the session ID:
+  - Claude: `~/.claude/sessions/<pid>.json` for each process on the tty. `procStart` is checked
+    against `ps -o lstart` to guard against recycled PIDs, and only `kind == "interactive"` counts,
+    so background and daemon processes are ignored.
+  - Codex, in this order:
+    1. argv `codex resume <uuid>`.
+    2. `~/.codex/logs_2.sqlite`, by process PID.
+    3. The `threads` table in `~/.codex/state_5.sqlite`: TUI, not a subagent, not archived, same
+       directory, `created_at` within 10 s of process start.
+    4. Otherwise the latest thread in the directory, marked `confidence: low`. Restore then opens
+       the picker (`codex resume` without an ID).
+
+    The databases are opened read-only.
+  - The original argv is saved so that flags survive a restore (`--model`, `--permission-mode`,
+    Codex `-c key=value`, `-p profile`, and others). Only session arguments are removed.
+  - The result goes to `~/.local/state/iterm-restore/snapshot.json`.
+- **`iterm-restore`** (CLI, and a LaunchAgent at login) opens windows back to front so the frontmost
+  window ends up on top. In each tab it uses `write text` to type
+  `cd -- '<directory>' && claude … --resume <id>` into the login shell, waiting 1.5 s between tabs.
+
+## Limitations
+
+- **Panes (splits) are restored as side-by-side vertical splits.** The exact layout (horizontal or
+  nested splits, sizes) is not preserved.
+- Only the directory and the Claude or Codex session are restored. Other programs (vim, ssh,
+  `npm run dev`, and so on) are not started. The pane only gets a `cd`. The snapshot records
+  `fg_command` for reference.
+- The hotkey window is skipped.
+- A tab title is restored only if it was custom (different from the session name). Programs set
+  dynamic titles themselves.
+- If a Codex ID cannot be determined with confidence (`low` heuristic only), the session picker
+  opens instead of guessing. If a Claude pane has no ID, `claude --resume` (the picker) opens.
+- `claude -c` and `codex resume --last` are never used, because they would create duplicates.
+- If `--resume <id>` fails, the shell in the tab stays open and shows the error.
+- Windows are created with the profile the pane had. If that profile no longer exists, Default is
+  used.
+- When you quit and reopen iTerm without a restart, restore **does not run automatically**. A
+  notification asks whether to restore the previous sessions, and you run `iterm-restore` yourself.
+- macOS shows `osascript` notifications under the "Script Editor" app. If you do not see them,
+  enable them in System Settings → Notifications → Script Editor.
+
+## Installation
+
+1. **Configure iTerm2 manually (the tool does not touch its settings):**
+   iTerm2 → Settings → General → Startup → **Window restoration policy** →
+   **"Don't Open Any Windows"**. Otherwise iTerm opens its own restored windows and you get
+   duplicate tabs.
+
+2. **Preview what the install will do:**
+
+   ```sh
+   cd ~/projects/iterm-restore
+   ./install.sh --dry-run
+   ```
+
+3. **Install:**
+
+   ```sh
+   ./install.sh
+   ```
+
+   The script is idempotent and can be run repeatedly. It:
+   - creates symlinks `~/.local/bin/iterm-snapshot` and `~/.local/bin/iterm-restore` pointing to
+     `bin/` in this project. An existing different file with the same name is moved to
+     `*.bak-<date>`. Do not move the project directory, or the symlinks break. If you do move it,
+     run `install.sh` again.
+   - generates `~/Library/LaunchAgents/local.iterm-restore.snapshot.plist` (every 60 s) and
+     `local.iterm-restore.restore.plist` (at login), with paths based on `$HOME`.
+   - loads them with `launchctl bootstrap gui/$(id -u) …`. The restore agent runs on load, but it
+     opens nothing unless there has been a restart since the last snapshot, and it skips running
+     sessions.
+
+4. **Grant Automation permission once.** The LaunchAgent controls iTerm through Apple Events, and
+   macOS asks for permission one time. Trigger the prompt manually:
+
+   ```sh
+   launchctl kickstart -k gui/$(id -u)/local.iterm-restore.snapshot
+   ```
+
+   A dialog like "python3 wants to control iTerm" appears. Click **Allow / OK**. If you missed it or
+   clicked Don't Allow, go to System Settings → **Privacy & Security → Automation**, find `python3`
+   (or `osascript`), and enable **iTerm**. Then repeat the kickstart. If you run `iterm-restore`
+   manually from iTerm, the permission applies to iTerm itself.
+
+5. **Verify that it runs:**
+
+   ```sh
+   launchctl list | grep iterm-restore              # two lines: …snapshot and …restore
+   tail ~/.local/state/iterm-restore/snapshot.log   # "snapshot: N windows, written:K-agents"
+   iterm-restore --list                             # saved snapshots
+   iterm-restore --dry-run                          # what would be restored
+   iterm-restore --dry-run --ignore-running         # what a restore would look like after a restart
+   ```
+
+## Usage
+
+```sh
+iterm-restore                 # show the plan and ask for confirmation
+iterm-restore --yes           # skip the question (also -y)
+iterm-restore --dry-run       # only print, open NOTHING (-v also shows the AppleScript)
+iterm-restore --list          # snapshot.json, previous-session.json, history
+iterm-restore --from ~/.local/state/iterm-restore/history/previous-20261109-181500.json
+iterm-restore --tab-delay 2   # longer pause between tabs, in seconds (default 1.5)
+iterm-restore --pane-delay 2  # longer pause between splits, in seconds (default 1.0)
+iterm-snapshot --print        # current state as JSON, saves nothing
+```
+
+`iterm-restore --auto` is the LaunchAgent mode. `--startup-delay` sets its pause before restoring
+(default 5 s).
+
+Restore is idempotent. A session that is already running is skipped (Claude by
+`~/.claude/sessions/*.json` with a live PID, Codex by its processes). A tab or window whose agents
+are all still running, with nothing to restore, is not opened. An ID that appears several times in
+a snapshot is restored once, and the other occurrences only get a `cd`.
+
+## How it works
+
+State lives in `~/.local/state/iterm-restore/`:
+
+| File | Purpose |
+|---|---|
+| `snapshot.json` | Current state of the running iTerm instance (iTerm PID and start time) |
+| `previous-session.json` | Last snapshot with agents from the previous iTerm instance |
+| `history/` | Ring of the last 10 distinct snapshots (`snapshot-*`) and 10 rotated ones (`previous-*`) |
+| `codex-cache.json` | Cache of Codex IDs by (PID, process start time) |
+| `restored.json` | Which snapshot was already restored, so automatic restore does not run twice |
+| `guard.json` | State of the protection against overwriting with an empty snapshot |
+| `snapshot.log`, `restore.log`, `launchd-*.log` | Logs |
+
+- **Rotation:** when a snapshot detects a different iTerm instance (different PID or start time) and
+  the old `snapshot.json` had at least one agent, it moves that file to `previous-session.json`. If
+  there was no restart in between and the snapshot has not been restored, it sends a notification.
+- **Automatic restore (login):** `iterm-restore --auto` restores only if the source snapshot is older
+  than boot (`sysctl kern.boottime`), has agents, and has not been restored yet. The source is
+  `previous-session.json`, or `snapshot.json` if it has not been rotated yet (for example right
+  after login). If the snapshot is more than about 1 h older than boot, a warning is printed and
+  logged.
+- **Snapshot protections:**
+  - On an AppleScript error (for example -1743, missing permission) nothing is overwritten and the
+    error is logged.
+  - A snapshot never launches iTerm (the AppleScript is wrapped in `if application id … is running`).
+  - "Sticky" IDs: if a pane had an agent ID within the last 2 minutes and now only shows a shell
+    (same pane by iTerm unique ID), the ID is kept. This typically happens during shutdown, when the
+    system kills agents before iTerm.
+  - Within one iTerm instance, a snapshot with agents is not replaced by one without agents until
+    that state has lasted at least 10 minutes. After you close all agents on purpose, days-old
+    sessions therefore do not come back.
+  - Writes use a temp file, `fsync`, and `os.replace`. Every external command has a 20 s timeout.
+  - Snapshot and restore exclude each other with `flock`. Snapshots are skipped during a restore.
+- **Window restore:** `open -b com.googlecode.iterm2`, then wait up to about 30 s for iTerm to answer
+  `count windows`. For each window: `create window with profile …`, `set bounds`, `write text` into
+  the session, `split vertically` for more panes, `create tab` for more tabs, then `select` the
+  original tab and apply `bounds` again.
+
+## Troubleshooting
+
+- **`snapshot.log` reports `-1743` or "Not authorized to send Apple events":** see step 4 of the
+  installation (Automation). The old snapshot is kept in the meantime.
+- **Nothing is being saved:** run `cat ~/.local/state/iterm-restore/launchd-snapshot.err.log` and
+  `launchctl print gui/$(id -u)/local.iterm-restore.snapshot | grep -E 'state|last exit'`.
+- **Nothing opened after a restart:** run `tail ~/.local/state/iterm-restore/restore.log`. The reason
+  is logged (for example "snapshot is newer than boot"). Restore manually with `iterm-restore`.
+- **Duplicate windows opened:** check the Window restoration policy (step 1 of the installation).
+- **Codex opened the picker instead of the conversation:** the ID could not be determined with
+  confidence (`confidence: low` in the snapshot). To make it reliable, start Codex as
+  `codex resume <id>`, or wait until Codex writes its logs.
+- **`claude` or `codex` command not found:** commands are typed into a login shell, so `~/.zshrc` is
+  loaded. Check `PATH` there.
+- **See the exact AppleScript without running it:** `iterm-restore --dry-run -v`.
+
+## Uninstall
+
+```sh
+cd ~/projects/iterm-restore
+./uninstall.sh --dry-run     # show what would happen
+./uninstall.sh               # boot out the agents, delete plists and our symlinks, keep state
+./uninstall.sh --purge       # also delete ~/.local/state/iterm-restore (snapshots, logs)
+```
+
+The script is idempotent. Files that do not belong to the tool (for example a different
+`~/.local/bin/iterm-snapshot` or `*.bak-*` backups) are left in place and listed.
+
+Then, manually:
+
+1. iTerm2 → Settings → General → Startup → Window restoration policy → set it back to the original
+   value (for example "Use System Window Restoration Setting").
+2. Optionally remove the permission in System Settings → Privacy & Security → Automation
+   (`python3` → iTerm).
+
+## Development and tests
+
+```sh
+python3 -m unittest discover -s tests -v
+bash -n install.sh && bash -n uninstall.sh
+```
+
+The tests do not touch iTerm, `~/.claude`, `~/.codex`, or LaunchAgents. They cover `ps` and argv
+parsing, flag removal, the Codex heuristic on temporary SQLite fixtures, rotation, sticky IDs and
+the guard, history, plan deduplication and idempotency, and AppleScript escaping.
+
+For manual experiments away from real state, set `ITERM_RESTORE_STATE_DIR=/some/tmp/dir`. The
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` environment variables change where Claude and Codex data is
+read from.
