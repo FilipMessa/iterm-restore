@@ -1,12 +1,49 @@
 # iterm-restore
 
-After a Mac restart (or after quitting iTerm2), iterm-restore reopens your iTerm2 windows and tabs,
-changes each one to the correct directory, and resumes the exact **Claude Code**
-(`claude --resume <id>`) or **Codex** (`codex resume <id>`) conversation. It does not use "the last
-session in this directory", so it works when several sessions run in one directory.
+**Restart your Mac and get every iTerm2 window, tab and AI coding session back, exactly where it was.**
 
-Requires macOS, iTerm2, and the system Python 3.9+ (`/usr/bin/python3`). There are no pip
-dependencies.
+iterm-restore saves the layout of your iTerm2 windows every minute. After a restart (or after
+quitting iTerm2) it reopens the windows and tabs, `cd`s each one into its directory, and resumes the
+exact **Claude Code** (`claude --resume <id>`) or **Codex** (`codex resume <id>`) conversation that
+was running there. It matches sessions by ID, not by "the last session in this directory", so it
+works when several sessions run in the same directory.
+
+- Automatic: a LaunchAgent takes a snapshot every 60 s and another restores at login.
+- Safe: restore is idempotent, skips sessions that are still running, and never guesses an ID it is
+  not sure about (it opens the session picker instead).
+- Keeps your flags: `--model`, `--permission-mode`, Codex `-c key=value`, `-p profile` and others
+  survive a restore.
+- Menu bar app to turn it on or off and to restore on demand.
+- No dependencies: the system Python 3.9+ (`/usr/bin/python3`), plain AppleScript, and `swiftc` for
+  the optional menu bar app.
+
+## Quick install
+
+On a Mac with iTerm2, [GitHub CLI](https://cli.github.com) (`brew install gh`, then `gh auth login`)
+and the Xcode Command Line Tools (`xcode-select --install`):
+
+```sh
+gh repo clone FilipMessa/iterm-restore ~/projects/iterm-restore && ~/projects/iterm-restore/install.sh
+```
+
+Then do the two one-time steps the script cannot do for you:
+
+1. iTerm2 → Settings → General → Startup → **Window restoration policy** → **"Don't Open Any
+   Windows"**.
+2. Allow Automation: run `launchctl kickstart -k gui/$(id -u)/local.iterm-restore.snapshot` and
+   click **OK** in the "python3 wants to control iTerm" dialog.
+
+Check it with `iterm-restore --dry-run --ignore-running`. Details for each step are below.
+
+## Requirements
+
+| | |
+|---|---|
+| OS | macOS |
+| Terminal | iTerm2 in `/Applications/iTerm.app` |
+| Python | `/usr/bin/python3` 3.9+ (comes with the Xcode Command Line Tools), no pip packages |
+| Menu bar app | `swiftc` from the Xcode Command Line Tools (optional, skipped if missing) |
+| Agents | `claude` and/or `codex` on the login shell's `PATH` |
 
 ## What it does
 
@@ -53,21 +90,30 @@ dependencies.
 - macOS shows `osascript` notifications under the "Script Editor" app. If you do not see them,
   enable them in System Settings → Notifications → Script Editor.
 
-## Installation
+## Installation step by step
 
-1. **Configure iTerm2 manually (the tool does not touch its settings):**
+1. **Get the code.** The repository is private, so clone it with your GitHub account:
+
+   ```sh
+   gh repo clone FilipMessa/iterm-restore ~/projects/iterm-restore
+   # or: git clone https://github.com/FilipMessa/iterm-restore.git ~/projects/iterm-restore
+   cd ~/projects/iterm-restore
+   ```
+
+   Any directory works, but pick a permanent one: the installed commands are symlinks into it.
+
+2. **Configure iTerm2 manually (the tool does not touch its settings):**
    iTerm2 → Settings → General → Startup → **Window restoration policy** →
    **"Don't Open Any Windows"**. Otherwise iTerm opens its own restored windows and you get
    duplicate tabs.
 
-2. **Preview what the install will do:**
+3. **Preview what the install will do:**
 
    ```sh
-   cd ~/projects/iterm-restore
    ./install.sh --dry-run
    ```
 
-3. **Install:**
+4. **Install:**
 
    ```sh
    ./install.sh
@@ -78,6 +124,7 @@ dependencies.
      `bin/` in this project. An existing different file with the same name is moved to
      `*.bak-<date>`. Do not move the project directory, or the symlinks break. If you do move it,
      run `install.sh` again.
+     Make sure `~/.local/bin` is on your `PATH`.
    - generates `~/Library/LaunchAgents/local.iterm-restore.snapshot.plist` (every 60 s) and
      `local.iterm-restore.restore.plist` (at login), with paths based on `$HOME`.
    - loads them with `launchctl bootstrap gui/$(id -u) …`. The restore agent runs on load, but it
@@ -85,7 +132,7 @@ dependencies.
      sessions.
    - builds `~/Applications/iTerm Restore.app` and starts it at login (see [Menu bar](#menu-bar)).
 
-4. **Grant Automation permission once.** The LaunchAgent controls iTerm through Apple Events, and
+5. **Grant Automation permission once.** The LaunchAgent controls iTerm through Apple Events, and
    macOS asks for permission one time. Trigger the prompt manually:
 
    ```sh
@@ -97,7 +144,7 @@ dependencies.
    (or `osascript`), and enable **iTerm**. Then repeat the kickstart. If you run `iterm-restore`
    manually from iTerm, the permission applies to iTerm itself.
 
-5. **Verify that it runs:**
+6. **Verify that it runs:**
 
    ```sh
    launchctl list | grep iterm-restore              # three lines: …snapshot, …restore, …menubar
@@ -106,6 +153,17 @@ dependencies.
    iterm-restore --dry-run                          # what would be restored
    iterm-restore --dry-run --ignore-running         # what a restore would look like after a restart
    ```
+
+## Updating
+
+```sh
+cd ~/projects/iterm-restore
+git pull
+./install.sh
+```
+
+`install.sh` only changes what is out of date: it reloads LaunchAgents whose plist changed and
+rebuilds the menu bar app when its source is newer than the installed binary.
 
 ## Usage
 
@@ -192,13 +250,13 @@ State lives in `~/.local/state/iterm-restore/`:
 
 ## Troubleshooting
 
-- **`snapshot.log` reports `-1743` or "Not authorized to send Apple events":** see step 4 of the
+- **`snapshot.log` reports `-1743` or "Not authorized to send Apple events":** see step 5 of the
   installation (Automation). The old snapshot is kept in the meantime.
 - **Nothing is being saved:** run `cat ~/.local/state/iterm-restore/launchd-snapshot.err.log` and
   `launchctl print gui/$(id -u)/local.iterm-restore.snapshot | grep -E 'state|last exit'`.
 - **Nothing opened after a restart:** run `tail ~/.local/state/iterm-restore/restore.log`. The reason
   is logged (for example "snapshot is newer than boot"). Restore manually with `iterm-restore`.
-- **Duplicate windows opened:** check the Window restoration policy (step 1 of the installation).
+- **Duplicate windows opened:** check the Window restoration policy (step 2 of the installation).
 - **Codex opened the picker instead of the conversation:** the ID could not be determined with
   confidence (`confidence: low` in the snapshot). To make it reliable, start Codex as
   `codex resume <id>`, or wait until Codex writes its logs.
