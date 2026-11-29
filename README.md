@@ -150,7 +150,7 @@ Check it with `iterm-restore --dry-run --ignore-running`. Details for each step 
 
    ```sh
    launchctl list | grep iterm-restore              # three lines: …snapshot, …restore, …menubar
-   tail ~/.local/state/iterm-restore/snapshot.log   # "snapshot: N windows, written:K-agents"
+   tail ~/.local/state/iterm-restore/snapshot.log   # "snapshot: N windows, written:K-agents[,M-commands]"
    iterm-restore --list                             # saved snapshots
    iterm-restore --dry-run                          # what would be restored
    iterm-restore --dry-run --ignore-running         # what a restore would look like after a restart
@@ -232,8 +232,10 @@ environment variable.
   invalid entry is dropped and the rest are kept.
 - Programs that rename themselves (npm shows as `npm run dev`) are matched by their title words, so
   arguments that contain spaces cannot be restored for those.
-- Automatic restore after a login still needs at least one Claude or Codex session in the snapshot.
-  A snapshot that holds only allowlisted commands can be restored manually with `iterm-restore`.
+- Allowlisted programs count as sessions for rotation, the empty-snapshot guard, the menu bar and
+  automatic restore, so a snapshot that holds only allowlisted commands is restored after a login
+  just like one with Claude or Codex sessions. Automatic restore checks the current config first:
+  if the entries were removed, the snapshot no longer counts and nothing is opened.
 - The argv of an allowlisted program is stored in the snapshot files, which are written with mode
   `0600`. Do not allowlist commands that have secrets on the command line.
 
@@ -262,7 +264,7 @@ State lives in `~/.local/state/iterm-restore/`:
 | File | Purpose |
 |---|---|
 | `snapshot.json` | Current state of the running iTerm instance (iTerm PID and start time) |
-| `previous-session.json` | Last snapshot with agents from the previous iTerm instance |
+| `previous-session.json` | Last snapshot with agents (or allowlisted commands) from the previous iTerm instance |
 | `history/` | Ring of the last 10 distinct snapshots (`snapshot-*`) and 10 rotated ones (`previous-*`) |
 | `codex-cache.json` | Cache of Codex IDs by (PID, process start time) |
 | `restored.json` | Which snapshot was already restored, so automatic restore does not run twice |
@@ -271,23 +273,25 @@ State lives in `~/.local/state/iterm-restore/`:
 | `snapshot.log`, `restore.log`, `launchd-*.log` | Logs |
 
 - **Rotation:** when a snapshot detects a different iTerm instance (different PID or start time) and
-  the old `snapshot.json` had at least one agent, it moves that file to `previous-session.json`. If
-  there was no restart in between and the snapshot has not been restored, it sends a notification.
+  the old `snapshot.json` had at least one agent or allowlisted command, it moves that file to
+  `previous-session.json`. If there was no restart in between and the snapshot has not been
+  restored, it sends a notification.
 - **Automatic restore (login):** `iterm-restore --auto` restores only if the source snapshot is older
-  than boot (`sysctl kern.boottime`), has agents, and has not been restored yet. The source is
-  `previous-session.json`, or `snapshot.json` if it has not been rotated yet (for example right
+  than boot (`sysctl kern.boottime`), has agents or allowlisted commands that the current config still
+  allows, and has not been restored yet. The source is `previous-session.json`, or `snapshot.json` if it has not been rotated yet (for example right
   after login). If the snapshot is more than about 1 h older than boot, a warning is printed and
   logged.
 - **Snapshot protections:**
   - On an AppleScript error (for example -1743, missing permission) nothing is overwritten and the
     error is logged.
   - A snapshot never launches iTerm (the AppleScript is wrapped in `if application id … is running`).
-  - "Sticky" IDs: if a pane had an agent ID within the last 2 minutes and now only shows a shell
+  - "Sticky" IDs: if a pane had an agent ID (or an allowlisted command) within the last 2 minutes and
+    now only shows a shell
     (same pane by iTerm unique ID), the ID is kept. This typically happens during shutdown, when the
     system kills agents before iTerm.
-  - Within one iTerm instance, a snapshot with agents is not replaced by one without agents until
-    that state has lasted at least 10 minutes. After you close all agents on purpose, days-old
-    sessions therefore do not come back.
+  - Within one iTerm instance, a snapshot with agents (or allowlisted commands) is not replaced by
+    one without any until that state has lasted at least 10 minutes. After you close all agents on
+    purpose, days-old sessions therefore do not come back.
   - Writes use a temp file, `fsync`, and `os.replace`. Every external command has a 20 s timeout.
   - Snapshot and restore exclude each other with `flock`. Snapshots are skipped during a restore.
 - **Window restore:** `open -b com.googlecode.iterm2`, then wait up to about 30 s for iTerm to answer

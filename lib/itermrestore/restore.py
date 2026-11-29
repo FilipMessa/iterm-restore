@@ -180,12 +180,22 @@ def select_source(paths: Paths, cur_instance: Optional[dict]) -> Tuple[Optional[
     return None, None
 
 
-def auto_decision(src: Optional[dict], boot: Optional[float], restored_key: Optional[str]) -> Tuple[bool, str]:
+def count_restorable(src: Optional[dict], allow: Optional[config_mod.Config] = None) -> int:
+    """Agent panes plus panes that would really plan as a `command` with the current config (the
+    allowlist is checked again at restore time, so a removed entry does not count)."""
+    commands = sum(1 for p in snap_mod.iter_panes(src)
+                   if snap_mod.is_command_pane(p) and plan_pane(p, set(), set(), allow)["action"] == "command")
+    return snap_mod.count_agents(src) + commands
+
+
+def auto_decision(src: Optional[dict], boot: Optional[float], restored_key: Optional[str],
+                  allow: Optional[config_mod.Config] = None) -> Tuple[bool, str]:
     """Automatic restore at login only after a reboot, and only once per snapshot."""
     if not src:
         return False, "no snapshot"
-    if snap_mod.count_agents(src) == 0:
-        return False, "snapshot has no agents"
+    if count_restorable(src, allow) == 0:
+        return False, ("snapshot has no agents and no commands allowed by the config"
+                       if snap_mod.count_commands(src) else "snapshot has no agents")
     if boot is None:
         return False, "unknown boot time"
     if (src.get("saved_at") or 0) >= boot:
@@ -332,9 +342,10 @@ def cmd_list(paths: Paths) -> int:
             continue
         tabs = sum(len(w.get("tabs", [])) for w in s["windows"])
         inst = s.get("iterm") or {}
-        print("  %-60s %s  windows=%d tabs=%d agents=%d  iTerm pid=%s" % (
+        n_cmd = snap_mod.count_commands(s)
+        print("  %-60s %s  windows=%d tabs=%d agents=%d%s  iTerm pid=%s" % (
             os.path.relpath(f, paths.state_dir), fmt_time(s.get("saved_at")), len(s["windows"]), tabs,
-            snap_mod.count_agents(s), inst.get("pid", "?")))
+            snap_mod.count_agents(s), (" commands=%d" % n_cmd) if n_cmd else "", inst.get("pid", "?")))
     return 0
 
 
@@ -392,13 +403,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         return EXIT_SOURCE_CHANGED
 
     if args.auto:
-        ok, reason = auto_decision(src, boot, (load_json(paths.restored) or {}).get("key"))
+        ok, reason = auto_decision(src, boot, (load_json(paths.restored) or {}).get("key"), allow)
         log.info("auto restore from %s: %s (%s)", src_path, ok, reason)
         if not ok:
             return 0
 
     saved = src.get("saved_at")
-    print("Source: %s (saved %s, agents: %d)" % (src_path, fmt_time(saved), snap_mod.count_agents(src)))
+    n_cmd = snap_mod.count_commands(src)
+    print("Source: %s (saved %s, agents: %d%s)" % (src_path, fmt_time(saved), snap_mod.count_agents(src),
+                                                   (", commands: %d" % n_cmd) if n_cmd else ""))
     if saved and boot and saved < boot - OLD_BEFORE_BOOT_WARN:
         msg = ("Warning: snapshot is %.1f h older than the last boot (%s) and may be stale."
                % ((boot - saved) / 3600.0, fmt_time(boot)))
