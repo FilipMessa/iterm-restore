@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Callable, List, Optional, Tuple
 
-from . import procs, restore
+from . import config as config_mod, procs, restore
 from . import snapshot as snap_mod
 from .util import Paths, atomic_write_json, load_json, run
 
@@ -91,7 +91,7 @@ def ago(seconds: float) -> str:
 
 
 def restore_view(src: Optional[dict], src_path: Optional[str], counts: Optional[dict]) -> dict:
-    sessions = (counts["resume"] + counts["picker"]) if counts else 0
+    sessions = (counts["resume"] + counts["picker"] + counts.get("command", 0)) if counts else 0
     if not src or not counts or counts["tabs"] == 0 or sessions == 0:
         return {"title": "No Sessions to Restore", "enabled": False}
     return {
@@ -168,7 +168,9 @@ def status(paths: Paths, now: float) -> dict:
     src_path, src = restore.select_source(paths, cur)
     counts = None
     if src:
-        counts = restore.plan_counts(restore.build_plan(src, restore.running_ids(rows, paths, write_cache=False)))
+        allow = config_mod.load(warn=False)  # polled often: a broken config is reported by iterm-restore itself
+        counts = restore.plan_counts(restore.build_plan(
+            src, restore.running_ids(rows, paths, write_cache=False, allow=allow), allow))
     wake = max(filter(None, (wake_time(), procs.boot_time())), default=None)
     return view_model(is_enabled(), load_json(paths.health), cur is not None,
                       snap_mod.normalize(load_json(paths.snapshot)), restore_view(src, src_path, counts), wake, now,

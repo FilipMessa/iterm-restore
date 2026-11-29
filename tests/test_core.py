@@ -1,10 +1,13 @@
 """Unit tests that never touch iTerm, ~/.claude, ~/.codex or LaunchAgents."""
+import io
 import json
 import logging
 import os
+import shlex
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -13,7 +16,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 
-from itermrestore import agents, iterm, procs, restore, service, snapshot  # noqa: E402
+from itermrestore import agents, config, iterm, procs, restore, service, snapshot  # noqa: E402
 from itermrestore.util import Paths, atomic_write_json, load_json  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
@@ -426,6 +429,401 @@ class TestRestorePlan(unittest.TestCase):
             self.assertEqual(restore.select_source(p, None)[0], p.snapshot)
         finally:
             shutil.rmtree(d)
+
+
+def write_config(d, data, raw=False):
+    path = os.path.join(d, "config.json")
+    with open(path, "w") as f:
+        f.write(data if raw else json.dumps(data))
+    return path
+
+
+def cfg(*entries):
+    return config.Config([list(e) for e in entries])
+
+
+def generic(argv, cwd="/p", fg_cwd=None, sid="sess-1"):
+    pane = {"kind": "shell", "cwd": cwd, "iterm_session_id": sid, "fg_argv": argv,
+            "fg_command": " ".join(argv)}
+    if fg_cwd:
+        pane["fg_cwd"] = fg_cwd
+    return pane
+
+
+class TestConfig(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def test_missing_file_is_off(self):
+        c = config.load(os.path.join(self.d, "nope.json"))
+        self.assertEqual(c.restore_commands, [])
+        self.assertFalse(c.matches(["npm", "run", "dev"]))
+
+    def test_malformed_is_off_and_warns(self):
+        for raw in ("{not json", "[]", '"x"', '{"restore_commands": "npm"}', '{"restore_commands": {"a": 1}}', ""):
+            with self.assertLogs("iterm-restore", level="WARNING"):
+                c = config.load(write_config(self.d, raw, raw=True))
+            self.assertEqual(c.restore_commands, [], raw)
+
+    def test_valid(self):
+        path = write_config(self.d, {"restore_commands": [["npm", "run", "dev"], ["ssh"]], "future_key": 1})
+        c = config.load(path)
+        self.assertEqual(c.restore_commands, [["npm", "run", "dev"], ["ssh"]])
+        self.assertEqual(c.path, path)
+
+    def test_empty_object_is_off_without_warning(self):
+        self.assertEqual(config.load(write_config(self.d, {})).restore_commands, [])
+
+    def test_invalid_entries_dropped_others_kept(self):
+        path = write_config(self.d, {"restore_commands": [["ssh"], [], "make watch", [1, 2], [""],
+                                                          ["/usr/bin/ssh"], ["make", "watch"]]})
+        with self.assertLogs("iterm-restore", level="WARNING") as cm:
+            c = config.load(path)
+        self.assertEqual(c.restore_commands, [["ssh"], ["make", "watch"]])
+        self.assertEqual(len(cm.records), 5)
+
+    def test_warnings_can_be_silenced(self):
+        with self.assertRaises(AssertionError):  # assertNoLogs is 3.10+
+            with self.assertLogs("iterm-restore", level="WARNING"):
+                config.load(write_config(self.d, "{bad", raw=True), warn=False)
+
+    def test_env_override(self):
+        old = os.environ.get(config.ENV_VAR)
+        try:
+            os.environ[config.ENV_VAR] = "/some/where.json"
+            self.assertEqual(config.config_path(), "/some/where.json")
+            del os.environ[config.ENV_VAR]
+            self.assertTrue(config.config_path().endswith("/.config/iterm-restore/config.json"))
+        finally:
+            if old is not None:
+                os.environ[config.ENV_VAR] = old
+
+
+class TestAllowlistMatching(unittest.TestCase):
+    def test_positive(self):
+        c = cfg(["npm", "run", "dev"], ["ssh"], ["make", "watch"])
+        self.assertTrue(c.matches(["npm", "run", "dev"]))
+        self.assertTrue(c.matches(["npm", "run", "dev", "--", "--port", "3000"]))  # extra args are replayed
+        self.assertTrue(c.matches(["ssh", "-p", "2222", "host"]))
+        self.assertTrue(c.matches(["make", "watch"]))
+
+    def test_basename_of_argv0(self):
+        c = cfg(["ssh"])
+        self.assertTrue(c.matches(["/usr/bin/ssh", "host"]))
+        self.assertFalse(c.matches(["/usr/bin/ssh-agent"]))
+        self.assertFalse(c.matches(["/tmp/ssh/evil"]))  # only the last path component counts
+
+    def test_negative(self):
+        c = cfg(["npm", "run", "dev"], ["make", "watch"])
+        self.assertFalse(c.matches(["npm", "run", "build"]))
+        self.assertFalse(c.matches(["npm", "install"]))
+        self.assertFalse(c.matches(["yarn", "run", "dev"]))
+        self.assertFalse(c.matches(["vim", "x"]))
+        self.assertFalse(c.matches([]))
+        self.assertFalse(c.matches(None))
+        self.assertFalse(c.matches(["", "run", "dev"]))
+        self.assertFalse(cfg().matches(["ssh"]))
+
+    def test_prefix_edges(self):
+        c = cfg(["npm", "run", "dev"])
+        self.assertFalse(c.matches(["npm", "run"]))  # shorter than the entry
+        self.assertFalse(c.matches(["npm"]))
+        self.assertFalse(c.matches(["npm", "run", "devtools"]))  # tokens are exact, not string prefixes
+        self.assertFalse(c.matches(["npm", "run", "dev2"]))
+        self.assertFalse(c.matches(["npm", "start", "run", "dev"]))  # prefix, not subsequence
+        self.assertFalse(cfg(["ssh"]).matches(["ssh2"]))
+        self.assertFalse(cfg(["ss"]).matches(["ssh"]))
+
+    def test_non_string_argv(self):
+        self.assertFalse(cfg(["ssh"]).matches(["ssh", 5]))
+
+
+class TestShellDetection(unittest.TestCase):
+    def test_is_shell(self):
+        for a in ("zsh", "-zsh", "/bin/bash", "-bash", "fish", "sh"):
+            self.assertTrue(procs.is_shell(a), a)
+        for a in ("ssh", "mosh", "/usr/bin/ssh", "npm", "vim", "rush"):
+            self.assertFalse(procs.is_shell(a), a)
+
+    def test_effective_argv_title_rewrite(self):
+        self.assertEqual(procs.effective_argv(["npm run dev", "", ""]), ["npm", "run", "dev"])
+        self.assertEqual(procs.effective_argv(["npm", "run", "dev"]), ["npm", "run", "dev"])
+        self.assertEqual(procs.effective_argv(["ssh", "host", ""]), ["ssh", "host", ""])
+        self.assertEqual(procs.effective_argv(["a b", "c"]), ["a b", "c"])
+
+
+def P(pid, command, stat="S+", tty="ttys001"):
+    return procs.Proc(pid, stat, tty, "Tue Oct 20 10:48:41 2026", command)
+
+
+class TestSnapshotArgv(unittest.TestCase):
+    def describe(self, tty_procs, argvs, cwds, allow=None, lookups=None):
+        d = tempfile.mkdtemp()
+
+        def cwd_of(pid):
+            if lookups is not None:
+                lookups.append(pid)
+            return cwds.get(pid)
+        try:
+            return snapshot.describe_pane({"tty": "/dev/ttys001", "unique_id": "U1", "profile": "Default"},
+                                          tty_procs, os.path.join(d, "sessions"), None, set(),
+                                          lambda p: argvs[p.pid], cwd_of, 100.0, allow)
+        finally:
+            shutil.rmtree(d)
+
+    def test_allowlisted_program_records_full_argv_and_cwd(self):
+        argv = ["ssh", "-p", "2222", "user@host name"]
+        pane = self.describe([P(10, "-zsh", "Ss"), P(20, "ssh -p 2222 user@host name")],
+                             {10: ["-zsh"], 20: argv}, {10: "/home", 20: "/work"}, cfg(["ssh"]))
+        self.assertEqual(pane["kind"], "shell")
+        self.assertEqual(pane["fg_argv"], argv)  # a list, not the truncated string
+        self.assertEqual(pane["fg_cwd"], "/work")
+        self.assertEqual(pane["cwd"], "/work")
+        self.assertEqual(pane["fg_command"], "ssh -p 2222 user@host name")  # kept for compatibility
+
+    def test_not_allowlisted_program_records_no_argv(self):
+        pane = self.describe([P(10, "-zsh", "Ss"), P(20, "mysql -pSECRET")],
+                             {10: ["-zsh"], 20: ["mysql", "-pSECRET"]}, {20: "/work"}, cfg(["ssh"], ["npm", "run", "dev"]))
+        self.assertNotIn("fg_argv", pane)
+        self.assertNotIn("fg_cwd", pane)
+        self.assertNotIn("SECRET", json.dumps({k: v for k, v in pane.items() if k != "fg_command"}))
+
+    def test_no_config_captures_nothing_and_adds_no_lookups(self):
+        for allow in (None, cfg()):
+            lookups, argv_calls = [], []
+            pane = self.describe([P(10, "-zsh", "Ss"), P(20, "ssh h")], {10: ["-zsh"], 20: ["ssh", "h"]},
+                                 {20: "/work"}, allow, lookups)
+            self.assertNotIn("fg_argv", pane)
+            self.assertNotIn("fg_cwd", pane)
+            self.assertEqual(lookups, [20])  # only the one lookup that existed before (the pane cwd)
+            self.assertEqual(pane["cwd"], "/work")
+            self.assertEqual(pane["fg_command"], "ssh h")
+
+    def test_long_argv_is_not_truncated(self):
+        argv = ["make", "watch", "X=" + "a" * 500]
+        pane = self.describe([P(20, " ".join(argv))], {20: argv}, {20: "/p"}, cfg(["make", "watch"]))
+        self.assertEqual(pane["fg_argv"], argv)
+        self.assertEqual(len(pane["fg_command"]), 200)
+
+    def test_foreground_group_uses_first_non_shell_process(self):
+        # `npm run dev`: npm renames itself, spawns sh -c and a node child that is the newest process
+        tty = [P(10, "-zsh", "Ss"), P(20, "npm run dev"), P(21, "sh -c vite"),
+               P(22, "node /p/node_modules/.bin/vite")]
+        argvs = {10: ["-zsh"], 20: ["npm run dev", "", ""], 21: ["sh", "-c", "vite"],
+                 22: ["node", "/p/node_modules/.bin/vite"]}
+        cwds = {20: "/p", 21: "/p", 22: "/p/app"}
+        pane = self.describe(tty, argvs, cwds, cfg(["npm", "run", "dev"]))
+        self.assertEqual(pane["fg_argv"], ["npm", "run", "dev"])
+        self.assertEqual(pane["fg_cwd"], "/p")
+        # the node child alone is not what was allowlisted
+        self.assertNotIn("fg_argv", self.describe(tty, argvs, cwds, cfg(["vite"])))
+
+    def test_plain_shell_has_no_argv(self):
+        pane = self.describe([P(10, "-zsh")], {10: ["-zsh"]}, {10: "/p"}, cfg(["zsh"], ["ssh"]))
+        self.assertNotIn("fg_argv", pane)
+        self.assertNotIn("fg_command", pane)
+        self.assertEqual(pane["cwd"], "/p")
+
+    def test_background_job_is_not_recorded(self):
+        pane = self.describe([P(10, "-zsh"), P(20, "vim x", "T")], {10: ["-zsh"], 20: ["vim", "x"]}, {10: "/p"},
+                             cfg(["vim"]))
+        self.assertNotIn("fg_argv", pane)
+
+    def test_state_files_are_private(self):
+        d = tempfile.mkdtemp()
+        try:
+            paths = Paths(d)
+            now = 1000.0
+            old = mk_snap(500, 98, "L", [[claude("P")]])
+            atomic_write_json(paths.snapshot, old)
+            os.chmod(paths.snapshot, 0o644)
+            new = mk_snap(now, 99, "L2", [[generic(["ssh", "h"])]])
+            new["iterm"] = {"pid": 99, "lstart": "L2", "started_at": 1}
+            snapshot.persist(paths, new, now)
+            files = [paths.snapshot, paths.previous] + [os.path.join(paths.history_dir, n)
+                                                         for n in os.listdir(paths.history_dir)]
+            self.assertGreaterEqual(len(files), 4)
+            for f in files:
+                self.assertEqual(os.stat(f).st_mode & 0o777, 0o600, f)
+        finally:
+            shutil.rmtree(d)
+
+    def test_sticky_keeps_restartable_program(self):
+        old = mk_snap(1000, 100, "L1", [[generic(["ssh", "h"])]])
+        old["windows"][0]["tabs"][0]["panes"][0]["seen_at"] = 1000
+        new = mk_snap(1060, 100, "L1", [[shell()]])
+        self.assertEqual(snapshot.apply_sticky(new, old, 1060), 1)
+        self.assertEqual(new["windows"][0]["tabs"][0]["panes"][0]["fg_argv"], ["ssh", "h"])
+        other = mk_snap(1060, 100, "L1", [[generic(["vim", "x"])]])  # now runs something else: not overwritten
+        self.assertEqual(snapshot.apply_sticky(other, old, 1060), 0)
+        late = mk_snap(1300, 100, "L1", [[shell()]])
+        self.assertEqual(snapshot.apply_sticky(late, old, 1300), 0)
+
+
+class TestCommandRestore(unittest.TestCase):
+    def test_no_config_is_exactly_today(self):
+        snap = mk_snap(1, 1, "L", [[generic(["npm", "run", "dev"])], [claude("A")]])
+        for allow in (None, cfg()):
+            plan = restore.build_plan(snap, set(), allow)
+            panes = [t["panes"][0] for t in plan[0]["tabs"]]
+            self.assertEqual([p["action"] for p in panes], ["cd", "resume"])
+            self.assertEqual(panes[0]["line"], "cd -- /p")
+            self.assertEqual(restore.plan_counts(plan)["command"], 0)
+
+    def test_allowlisted_command_is_planned(self):
+        snap = mk_snap(1, 1, "L", [[generic(["npm", "run", "dev"], cwd="/p/sub", fg_cwd="/p")]])
+        plan = restore.build_plan(snap, set(), cfg(["npm", "run", "dev"]))
+        p = plan[0]["tabs"][0]["panes"][0]
+        self.assertEqual((p["action"], p["kind"]), ("command", "command"))
+        self.assertEqual(p["line"], "cd -- /p && npm run dev")  # the program's own cwd, not the pane's
+        self.assertEqual(restore.plan_counts(plan)["command"], 1)
+
+    def test_not_allowlisted_is_cd_only(self):
+        snap = mk_snap(1, 1, "L", [[generic(["npm", "run", "build"])], [generic(["npm", "run", "devtools"])]])
+        plan = restore.build_plan(snap, set(), cfg(["npm", "run", "dev"]))
+        self.assertEqual([t["panes"][0]["action"] for t in plan[0]["tabs"]], ["cd", "cd"])
+
+    def test_agent_pane_wins(self):
+        pane = claude("A")
+        pane.update(fg_argv=["ssh", "h"], fg_cwd="/elsewhere")
+        codex = {"kind": "codex", "id": "C", "cwd": "/c", "confidence": "high", "argv": ["codex"],
+                 "fg_argv": ["ssh", "h"]}
+        plan = restore.build_plan(mk_snap(1, 1, "L", [[pane], [codex]]), set(), cfg(["ssh"], ["claude"], ["codex"]))
+        panes = [t["panes"][0] for t in plan[0]["tabs"]]
+        self.assertEqual([p["action"] for p in panes], ["resume", "resume"])
+        self.assertEqual(panes[0]["line"], "cd -- /p && claude --resume A")
+        self.assertEqual(panes[1]["line"], "cd -- /c && codex resume C")
+        # an allowlisted `claude` command never replaces agent handling for a shell pane either
+        dup = mk_snap(1, 1, "L", [[claude("A")], [claude("A")]])
+        self.assertEqual([t["panes"][0]["action"] for t in restore.build_plan(dup, set(), cfg(["claude"]))[0]["tabs"]],
+                         ["resume", "cd"])
+
+    def test_login_shell_never_restarted(self):
+        # the snapshot never records a shell as fg_argv, and an allowlist entry alone must not start one
+        snap = mk_snap(1, 1, "L", [[generic(["zsh"])], [generic(["-zsh"])], [generic(["/bin/bash", "-l"])]])
+        plan = restore.build_plan(snap, set(), cfg(["zsh"], ["-zsh"], ["bash", "-l"]))
+        self.assertEqual([t["panes"][0]["action"] for t in plan[0]["tabs"]], ["cd", "cd", "cd"])
+
+    def test_quoting_every_token(self):
+        argv = ["ssh", "-o", "ProxyCommand=nc %h 22; rm -rf ~", "host name", "it's", "$(id)", "`id`", "a\\b", "",
+                "*", "x&y"]
+        snap = mk_snap(1, 1, "L", [[generic(argv, cwd="/p/it's here; ls")]])
+        plan = restore.build_plan(snap, set(), cfg(["ssh"]))
+        line = plan[0]["tabs"][0]["panes"][0]["line"]
+        parts = shlex.split(line)
+        self.assertEqual(parts[:4], ["cd", "--", "/p/it's here; ls", "&&"])
+        self.assertEqual(parts[4:], argv)  # the shell reads back exactly the saved tokens
+        # and the AppleScript literal that carries the line round-trips as well
+        lit = iterm.as_quote(line)
+        self.assertEqual(lit[1:-1].replace('\\"', '"').replace("\\\\", "\\"), line)
+        script = iterm.script_new_window("", None, [line], None)
+        self.assertIn("write text " + lit, script)
+
+    def test_control_characters_are_refused(self):
+        for bad in (["ssh", "a\nb"], ["ssh", "a\rb"], ["ssh", "a\x00b"], ["ssh", "a\x1bb"]):
+            plan = restore.build_plan(mk_snap(1, 1, "L", [[generic(bad)]]), set(), cfg(["ssh"]))
+            p = plan[0]["tabs"][0]["panes"][0]
+            self.assertEqual(p["action"], "cd", bad)
+            self.assertEqual(p["line"], "cd -- /p")
+            self.assertIn("not restarted", p["note"])
+
+    def test_no_cwd_is_refused(self):
+        pane = generic(["ssh", "h"], cwd=None)
+        p = restore.build_plan(mk_snap(1, 1, "L", [[pane]]), set(), cfg(["ssh"]))[0]["tabs"][0]["panes"][0]
+        self.assertEqual(p["action"], "cd")
+        self.assertIn("not restarted", p["note"])
+
+    def test_snapshot_is_revalidated_against_current_allowlist(self):
+        snap = mk_snap(1, 1, "L", [[generic(["rm", "-rf", "/"])]])
+        plan = restore.build_plan(snap, set(), cfg(["ssh"]))
+        self.assertEqual(plan[0]["tabs"][0]["panes"][0]["action"], "cd")
+        for bad in ("ssh", None, 5, [], [5], [""]):
+            pane = generic(["ssh"])
+            pane["fg_argv"] = bad
+            plan = restore.build_plan(mk_snap(1, 1, "L", [[pane]]), set(), cfg(["ssh"]))
+            self.assertNotEqual(plan[0]["tabs"][0]["panes"][0]["action"], "command", bad)
+
+    def test_idempotency_same_argv_and_cwd_is_skipped(self):
+        argv = ["npm", "run", "dev"]
+        snap = mk_snap(1, 1, "L", [[generic(argv, fg_cwd="/p")]])
+        allow = cfg(["npm", "run", "dev"])
+        plan = restore.build_plan(snap, {restore.command_key(argv, "/p")}, allow)
+        self.assertTrue(plan[0]["skip"])
+        self.assertEqual(plan[0]["tabs"][0]["panes"][0]["action"], "skip-running")
+        self.assertEqual(restore.plan_counts(plan)["tabs"], 0)
+        for other in (restore.command_key(argv, "/elsewhere"), restore.command_key(["npm", "run", "dev", "-x"], "/p"),
+                      ("claude", "p")):
+            plan = restore.build_plan(snap, {other}, allow)
+            self.assertEqual(plan[0]["tabs"][0]["panes"][0]["action"], "command")
+
+    def test_tab_with_running_command_and_new_command_is_not_skipped(self):
+        a, b = ["ssh", "a"], ["ssh", "b"]
+        snap = mk_snap(1, 1, "L", [[generic(a, fg_cwd="/p"), generic(b, fg_cwd="/p")]])
+        plan = restore.build_plan(snap, {restore.command_key(a, "/p")}, cfg(["ssh"]))
+        self.assertFalse(plan[0]["skip"])
+        self.assertEqual([p["action"] for p in plan[0]["tabs"][0]["panes"]], ["skip-running", "command"])
+        self.assertEqual([p["line"] for p in plan[0]["tabs"][0]["panes"]], ["", "cd -- /p && ssh b"])
+
+    def test_identical_panes_in_one_snapshot_both_start(self):
+        snap = mk_snap(1, 1, "L", [[generic(["ssh", "h"])], [generic(["ssh", "h"])]])
+        plan = restore.build_plan(snap, set(), cfg(["ssh"]))
+        self.assertEqual([t["panes"][0]["action"] for t in plan[0]["tabs"]], ["command", "command"])
+
+    def test_running_commands_sees_real_process(self):
+        d = os.path.realpath(tempfile.mkdtemp())
+        proc = subprocess.Popen(["/bin/sleep", "30"], cwd=d)
+        try:
+            rows = [P(proc.pid, "/bin/sleep 30"), P(os.getpid(), "python", tty="??")]
+            found = restore.running_commands(rows, cfg(["sleep"]))
+            self.assertIn(restore.command_key(["/bin/sleep", "30"], d), found)
+            self.assertEqual(restore.running_commands(rows, cfg(["tail"])), set())
+            self.assertEqual(restore.running_commands([P(proc.pid, "x", tty="??")], cfg(["sleep"])), set())
+        finally:
+            proc.kill()
+            proc.wait()
+            shutil.rmtree(d)
+
+    def test_dry_run_output_is_labelled(self):
+        snap = mk_snap(1, 1, "L", [[generic(["npm", "run", "dev"], fg_cwd="/p")], [claude("A")], [shell()]])
+        plan = restore.build_plan(snap, set(), cfg(["npm", "run", "dev"]))
+        out = io.StringIO()
+        restore.print_plan(plan, out=out)
+        text = out.getvalue()
+        line = next(l for l in text.splitlines() if "npm run dev" in l)
+        self.assertIn("command", line)
+        self.assertIn("ALLOWLISTED COMMAND", line)
+        self.assertIn("cd -- /p && npm run dev", line)
+        self.assertNotIn("ALLOWLISTED", next(l for l in text.splitlines() if "claude --resume" in l))
+        # without an allowlist the same snapshot prints no command at all
+        out2 = io.StringIO()
+        restore.print_plan(restore.build_plan(snap, set()), out=out2)
+        self.assertNotIn("npm", out2.getvalue())
+
+    def test_dry_run_script_shows_the_command(self):
+        snap = mk_snap(1, 1, "L", [[generic(["ssh", "h"])]])
+        plan = restore.build_plan(snap, set(), cfg(["ssh"]))
+        out = io.StringIO()
+        restore.print_plan(plan, out=out, show_scripts=True)
+        self.assertIn('write text "cd -- /p && ssh h"', out.getvalue())
+
+    def test_legacy_snapshot_still_restores(self):
+        snap = snapshot.normalize(load_json(os.path.join(FIX, "legacy_snapshot.json")))
+        base = restore.build_plan(snap, set())
+        with_cfg = restore.build_plan(snap, set(), cfg(["npm", "run", "dev"], ["ssh"]))
+        self.assertEqual(base, with_cfg)
+        self.assertEqual(restore.plan_counts(with_cfg)["command"], 0)
+        self.assertEqual(restore.plan_counts(with_cfg), restore.plan_counts(base))
+        # a v2 snapshot written before fg_argv existed (fg_command only) is cd only
+        old = mk_snap(1, 1, "L", [[{"kind": "shell", "cwd": "/p", "fg_command": "npm run dev"}]])
+        p = restore.build_plan(old, set(), cfg(["npm", "run", "dev"]))[0]["tabs"][0]["panes"][0]
+        self.assertEqual((p["action"], p["line"]), ("cd", "cd -- /p"))
+
+    def test_menu_counts_commands_as_sessions(self):
+        counts = {"windows": 1, "tabs": 1, "resume": 0, "picker": 0, "command": 1, "cd": 0, "skip-running": 0}
+        self.assertTrue(service.restore_view({"saved_at": 1.0}, "/s.json", counts)["enabled"])
 
 
 class TestAppleScript(unittest.TestCase):

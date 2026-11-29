@@ -1,17 +1,21 @@
 """Restore planning (pure) and execution, plus the `iterm-restore` CLI."""
 import argparse
+import json
 import os
+import re
 import shlex
 import sys
 import time
 from typing import List, Optional, Set, Tuple
 
-from . import agents, iterm, procs
+from . import agents, config as config_mod, iterm, procs
 from . import snapshot as snap_mod
 from .util import Paths, atomic_write_json, claude_sessions_dir, codex_home, load_json, log, setup_logging, \
     state_lock
 
 OLD_BEFORE_BOOT_WARN = 3600  # s
+LIVE_ACTIONS = {"resume", "picker", "command"}  # actions that start something (a tab with one is never skipped)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 EXIT_PERMISSION = 6  # read by menubar/main.swift
 EXIT_SOURCE_CHANGED = 7
 
@@ -30,10 +34,49 @@ def shell_line(cwd: Optional[str], argv: Optional[List[str]]) -> str:
     return " && ".join(parts)
 
 
-def plan_pane(pane: dict, running: Set[Tuple[str, str]], seen: Set[Tuple[str, str]]) -> dict:
+def command_key(argv: List[str], cwd: Optional[str]) -> Tuple[str, str]:
+    """Identity of an allowlisted program in the `running` set: same argv and same cwd."""
+    return "cmd", json.dumps([list(argv), cwd])
+
+
+def safe_argv(argv) -> bool:
+    """A saved argv that may be typed into a shell: non-empty list of strings, no control characters
+    (AppleScript quoting would drop a newline and change the command instead of failing)."""
+    return (isinstance(argv, list) and bool(argv) and bool(argv[0])
+            and all(isinstance(a, str) and not _CTRL_RE.search(a) for a in argv))
+
+
+def plan_command(pane: dict, res: dict, running: Set[Tuple[str, str]],
+                 allow: Optional[config_mod.Config]) -> None:
+    """Non-agent pane whose saved foreground program is on the user's allowlist: restart it.
+    The allowlist is checked here, at restore time, so editing the snapshot cannot run anything else."""
+    argv = pane.get("fg_argv")
+    if allow is None or not argv or not allow.matches(argv):
+        return
+    if procs.is_shell(argv[0]):
+        return  # the login shell itself is never "restarted"
+    cwd = pane.get("fg_cwd") or pane.get("cwd")
+    if not safe_argv(argv):
+        res["note"] = "allowlisted command has unprintable characters, not restarted"
+    elif not cwd:
+        res["note"] = "allowlisted command has no saved directory, not restarted"
+    elif command_key(argv, cwd) in running:
+        res.update(kind="command", cwd=cwd, action="skip-running", note="already running")
+    else:
+        res.update(kind="command", cwd=cwd, action="command", argv=list(argv),
+                   note="restarts the program that was running")
+
+
+def plan_pane(pane: dict, running: Set[Tuple[str, str]], seen: Set[Tuple[str, str]],
+              allow: Optional[config_mod.Config] = None) -> dict:
     """Decide what to do for one saved pane.
 
-    actions: resume | picker | cd | skip-running
+    actions: resume | picker | cd | skip-running | command
+
+    Agent panes always win. `command` only applies to other panes, when `allow` (the config) lists
+    the saved foreground program. Unlike agent IDs, commands are not de-duplicated inside a snapshot
+    (two `ssh host` panes are legitimate); they are skipped when the same argv already runs in the
+    same directory.
     """
     kind = pane.get("kind")
     cwd = pane.get("cwd")
@@ -63,11 +106,14 @@ def plan_pane(pane: dict, running: Set[Tuple[str, str]], seen: Set[Tuple[str, st
         else:
             res.update(action="picker", argv=agents.codex_restore_argv(pane.get("argv"), None),
                        note="low ID confidence (%s), opening the picker" % (sid or "none"))
-    res["line"] = shell_line(cwd, res["argv"]) if res["action"] != "skip-running" else ""
+    else:
+        plan_command(pane, res, running, allow)
+    res["line"] = shell_line(res["cwd"], res["argv"]) if res["action"] != "skip-running" else ""
     return res
 
 
-def build_plan(snap: dict, running: Set[Tuple[str, str]]) -> List[dict]:
+def build_plan(snap: dict, running: Set[Tuple[str, str]],
+               allow: Optional[config_mod.Config] = None) -> List[dict]:
     """Restore plan in creation order: windows back-to-front (front window is created last).
 
     A tab/window whose agents are all still running (and that has nothing to resume) is skipped,
@@ -81,13 +127,13 @@ def build_plan(snap: dict, running: Set[Tuple[str, str]]) -> List[dict]:
     for zi, w in enumerate(windows):
         tabs = []
         for ti, t in enumerate(w.get("tabs", [])):
-            panes = [plan_pane(p, running, seen) for p in t.get("panes", [])]
+            panes = [plan_pane(p, running, seen, allow) for p in t.get("panes", [])]
             acts = {p["action"] for p in panes}
-            skip = "skip-running" in acts and not acts & {"resume", "picker"}
+            skip = "skip-running" in acts and not acts & LIVE_ACTIONS
             tabs.append({"index": ti, "title": t.get("title") if t.get("custom_title") else None,
                          "panes": panes, "skip": skip})
         acts = {p["action"] for t in tabs for p in t["panes"]}
-        wskip = (not tabs) or ("skip-running" in acts and not acts & {"resume", "picker"})
+        wskip = (not tabs) or ("skip-running" in acts and not acts & LIVE_ACTIONS)
         live_tabs = [t for t in tabs if not t["skip"]]
         if not live_tabs:
             wskip = True
@@ -104,7 +150,7 @@ def build_plan(snap: dict, running: Set[Tuple[str, str]]) -> List[dict]:
 
 
 def plan_counts(plan: List[dict]) -> dict:
-    c = {"windows": 0, "tabs": 0, "resume": 0, "picker": 0, "cd": 0, "skip-running": 0}
+    c = {"windows": 0, "tabs": 0, "resume": 0, "picker": 0, "command": 0, "cd": 0, "skip-running": 0}
     for w in plan:
         if not w["skip"]:
             c["windows"] += 1
@@ -149,7 +195,8 @@ def auto_decision(src: Optional[dict], boot: Optional[float], restored_key: Opti
     return True, "reboot since snapshot"
 
 
-def running_ids(ps_rows: List[procs.Proc], paths: Paths, write_cache: bool) -> Set[Tuple[str, str]]:
+def running_ids(ps_rows: List[procs.Proc], paths: Paths, write_cache: bool,
+                allow: Optional[config_mod.Config] = None) -> Set[Tuple[str, str]]:
     by_pid = {p.pid: p for p in ps_rows}
     ids = {("claude", i) for i in agents.running_claude_ids(claude_sessions_dir(), by_pid)}
     cache = load_json(paths.codex_cache) or {}
@@ -168,7 +215,21 @@ def running_ids(ps_rows: List[procs.Proc], paths: Paths, write_cache: bool) -> S
             atomic_write_json(paths.codex_cache, resolver.cache)
         except OSError:
             pass
+    if allow is not None and allow.restore_commands:
+        ids |= running_commands(ps_rows, allow)
     return ids
+
+
+def running_commands(ps_rows: List[procs.Proc], allow: config_mod.Config) -> Set[Tuple[str, str]]:
+    """Allowlisted programs already running on any tty, keyed by (argv, cwd)."""
+    out = set()  # type: Set[Tuple[str, str]]
+    for p in ps_rows:
+        if not p.tty or p.tty in ("??", "-"):
+            continue
+        argv = procs.effective_argv(procs.proc_argv(p.pid, p.command))
+        if argv and not procs.is_shell(argv[0]) and allow.matches(argv):
+            out.add(command_key(argv, procs.cwd_of(p.pid)))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +255,8 @@ def print_plan(plan: List[dict], out=sys.stdout, show_scripts: bool = False, pan
                 label = "pane" if pi == 0 else "split"
                 missing = p["cwd"] and not os.path.isdir(p["cwd"])
                 note = p["note"] + (" (directory does not exist!)" if missing else "")
+                if p["action"] == "command":
+                    note = "ALLOWLISTED COMMAND (restore_commands in the config): " + note
                 print("    %-5s %-7s %-13s %s%s" % (label, p["kind"], p["action"], p["line"] or "-",
                                                    ("   # " + note) if note else ""), file=out)
         if show_scripts and not w["skip"]:
@@ -300,6 +363,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     paths = Paths()
     setup_logging("restore", paths, args.verbose)
+    allow = config_mod.load()
     if args.status_json or args.turn_on or args.turn_off:
         from . import service  # imported here because service builds on this module
         return service.main(paths, args.turn_on, args.turn_off)
@@ -343,12 +407,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     if src.get("legacy"):
         print("Note: snapshot is in the old format (no argv, bounds, or tab titles).")
 
-    running = set() if args.ignore_running else running_ids(ps_rows, paths, write_cache=not args.dry_run)
-    plan = build_plan(src, running)
+    if allow.restore_commands:
+        print("Config: %s (%d allowlisted commands)" % (allow.path, len(allow.restore_commands)))
+    running = set() if args.ignore_running else running_ids(ps_rows, paths, write_cache=not args.dry_run,
+                                                            allow=allow)
+    plan = build_plan(src, running, allow)
     c = plan_counts(plan)
     print_plan(plan, show_scripts=args.verbose and args.dry_run, pane_delay=args.pane_delay)
     print("Total: windows %(windows)d, tabs %(tabs)d, resume %(resume)d, picker %(picker)d, cd %(cd)d, "
-          "skipped (running) %(skip-running)d" % c)
+          "skipped (running) %(skip-running)d" % c
+          + (", allowlisted commands %d" % c["command"] if c["command"] else ""))
 
     if args.dry_run:
         print("--dry-run: nothing was opened.")
@@ -376,8 +444,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 log.error("iTerm did not answer within 30 s")
                 return 3
             # Re-check running ids right before opening anything (idempotency).
-            running = running_ids(procs.ps_table(), paths, write_cache=True)
-            plan = build_plan(src, running)
+            running = running_ids(procs.ps_table(), paths, write_cache=True, allow=allow)
+            plan = build_plan(src, running, allow)
             opened, errors = execute(plan, args.tab_delay, args.pane_delay)
         except iterm.AppleScriptError as e:
             if e.code == -1743:
