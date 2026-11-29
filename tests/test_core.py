@@ -821,10 +821,124 @@ class TestCommandRestore(unittest.TestCase):
         p = restore.build_plan(old, set(), cfg(["npm", "run", "dev"]))[0]["tabs"][0]["panes"][0]
         self.assertEqual((p["action"], p["line"]), ("cd", "cd -- /p"))
 
+    def test_counts(self):
+        s = mk_snap(1, 1, "L", [[claude("A")], [generic(["ssh", "h"])], [shell()], [generic(["vim"])]])
+        s["windows"][0]["tabs"][3]["panes"][0].pop("fg_argv")  # not allowlisted at snapshot time: not stored
+        self.assertEqual((snapshot.count_agents(s), snapshot.count_commands(s), snapshot.count_restorable(s)),
+                         (1, 1, 2))
+        self.assertEqual(snapshot.counts_text(s), "1 agents, 1 commands")
+        self.assertEqual(snapshot.counts_text(mk_snap(1, 1, "L", [[claude("A")]])), "1 agents")  # unchanged
+        # an agent pane that also carries fg_argv counts once, as an agent
+        both = claude("A")
+        both["fg_argv"] = ["ssh"]
+        self.assertEqual(snapshot.count_restorable(mk_snap(1, 1, "L", [[both]])), 1)
+
+    def test_signature_distinguishes_commands(self):
+        a = mk_snap(1, 1, "L", [[generic(["ssh", "a"])]])
+        b = mk_snap(1, 1, "L", [[generic(["ssh", "b"])]])
+        self.assertNotEqual(snapshot.signature(a), snapshot.signature(b))
+        self.assertEqual(snapshot.signature(mk_snap(1, 1, "L", [[claude("A")]])),
+                         json.dumps([[[["claude", "A", "/p"]]]]))  # no config: same signature as before
+
+    def test_auto_decision_command_only(self):
+        s = mk_snap(1000, 1, "L", [[generic(["npm", "run", "dev"])]])
+        allow = cfg(["npm", "run", "dev"])
+        self.assertTrue(restore.auto_decision(s, 2000, None, allow)[0])
+        self.assertFalse(restore.auto_decision(s, 500, None, allow)[0])  # no reboot
+        self.assertFalse(restore.auto_decision(s, 2000, snapshot.snapshot_key(s), allow)[0])  # already restored
+
+    def test_auto_decision_rechecks_the_config(self):
+        s = mk_snap(1000, 1, "L", [[generic(["npm", "run", "dev"])]])
+        for allow in (None, cfg(), cfg(["ssh"]), cfg(["npm", "run", "build"])):
+            ok, reason = restore.auto_decision(s, 2000, None, allow)
+            self.assertFalse(ok)  # entries removed from the config: no auto restore into empty windows
+            self.assertIn("no agents", reason)
+        self.assertIn("config", restore.auto_decision(s, 2000, None, None)[1])
+        # without any commands in the snapshot the reason is the one it always was
+        self.assertEqual(restore.auto_decision(mk_snap(1000, 1, "L", [[shell()]]), 2000, None)[1],
+                         "snapshot has no agents")
+        # a snapshot with an agent still restores, whatever the config says
+        mixed = mk_snap(1000, 1, "L", [[generic(["npm", "run", "dev"])], [claude("A")]])
+        self.assertTrue(restore.auto_decision(mixed, 2000, None, None)[0])
+        self.assertEqual(restore.count_restorable(mixed, None), 1)
+        self.assertEqual(restore.count_restorable(mixed, cfg(["npm", "run", "dev"])), 2)
+
+    def test_auto_decision_command_already_running_is_not_a_blocker_here(self):
+        # idempotency is the plan's job: auto_decision only says "there is something restorable"
+        s = mk_snap(1000, 1, "L", [[generic(["ssh", "h"], fg_cwd="/p")]])
+        self.assertTrue(restore.auto_decision(s, 2000, None, cfg(["ssh"]))[0])
+
     def test_menu_counts_commands_as_sessions(self):
         counts = {"windows": 1, "tabs": 1, "resume": 0, "picker": 0, "command": 1, "cd": 0, "skip-running": 0}
         self.assertTrue(service.restore_view({"saved_at": 1.0}, "/s.json", counts)["enabled"])
 
+
+
+class TestCommandOnlyPersist(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.paths = Paths(self.d)
+        self.orig_notify = snapshot.notify
+        self.notified = []
+        snapshot.notify = lambda *a: self.notified.append(a)
+
+    def tearDown(self):
+        snapshot.notify = self.orig_notify
+        shutil.rmtree(self.d)
+
+    def test_rotation(self):
+        atomic_write_json(self.paths.snapshot, mk_snap(1000, 99, "L0", [[generic(["ssh", "h"])]]))
+        new = mk_snap(2000, 100, "L1", [[shell()]])
+        new["boot_time"] = 10
+        status = snapshot.persist(self.paths, new, 2000)
+        self.assertIn("rotated", status)
+        self.assertIn("notified", status)
+        self.assertIn("1 commands", self.notified[0][1])
+        self.assertEqual(load_json(self.paths.previous)["saved_at"], 1000)
+        self.assertEqual(restore.select_source(self.paths, {"pid": 100, "lstart": "L1"})[0], self.paths.previous)
+
+    def test_no_rotation_without_commands_or_agents(self):
+        atomic_write_json(self.paths.snapshot, mk_snap(1000, 99, "L0", [[shell()]]))
+        new = mk_snap(2000, 100, "L1", [[shell()]])
+        self.assertNotIn("rotated", snapshot.persist(self.paths, new, 2000))
+
+    def test_guard_holds_then_confirms_empty(self):
+        atomic_write_json(self.paths.snapshot, mk_snap(1000, 100, "L1", [[generic(["ssh", "h"])]]))
+        st = snapshot.persist(self.paths, mk_snap(1300, 100, "L1", [[shell("other")]]), 1300)
+        self.assertIn("held", st)
+        self.assertEqual(load_json(self.paths.snapshot)["saved_at"], 1000)
+        st = snapshot.persist(self.paths, mk_snap(1950, 100, "L1", [[shell("other")]]), 1950)  # > 10 min later
+        self.assertNotIn("held", st)
+        self.assertEqual(load_json(self.paths.snapshot)["saved_at"], 1950)
+
+    def test_guard_pure(self):
+        old = mk_snap(1000, 100, "L1", [[generic(["ssh", "h"])]])
+        empty = mk_snap(1100, 100, "L1", [[shell()]])
+        self.assertFalse(snapshot.guard_decision(empty, old, True, {}, 1100)[0])
+        # swapping one command for another is a normal write
+        other = mk_snap(1100, 100, "L1", [[generic(["make", "watch"])]])
+        self.assertEqual(snapshot.guard_decision(other, old, True, {}, 1100)[2], "normal")
+
+    def test_status_and_history(self):
+        s = mk_snap(1000, 100, "L1", [[claude("A")], [generic(["ssh", "h"])]])
+        self.assertIn("written:1-agents,1-commands", snapshot.persist(self.paths, s, 1000))
+        s2 = mk_snap(1060, 100, "L1", [[claude("A")]])
+        self.assertTrue(snapshot.persist(self.paths, s2, 1060).endswith("written:1-agents"))  # unchanged format
+        # command-only snapshots that differ only in the program get their own history entries
+        for i, prog in enumerate(("a", "b")):
+            self.assertIsNotNone(snapshot.history_add(self.paths, mk_snap(i, 1, "L", [[generic(["ssh", prog])]]),
+                                                      "snapshot", 5000 + i))
+
+    def test_no_config_behaviour_unchanged(self):
+        # agent-only snapshots take exactly the old paths
+        atomic_write_json(self.paths.snapshot, mk_snap(1000, 100, "L1", [[claude("a", seen=1000)]]))
+        self.assertIn("held", snapshot.persist(self.paths, mk_snap(1300, 100, "L1", [[shell("x")]]), 1300))
+        self.assertEqual(snapshot.counts_text(load_json(self.paths.snapshot)), "1 agents")
+
+    def test_menu_detail_counts_commands(self):
+        s = mk_snap(1000, 100, "L1", [[claude("A")], [generic(["ssh", "h"])]])
+        vm = service.view_model(True, {"ok_at": 1000}, True, s, {"enabled": False}, None, 1010, "/log")
+        self.assertIn("2 sessions", vm["detail"])
 
 class TestAppleScript(unittest.TestCase):
     def test_as_quote(self):

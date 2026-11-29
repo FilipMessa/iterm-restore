@@ -133,7 +133,7 @@ def view_model(enabled: bool, health: Optional[dict], iterm_running: bool, snap:
         if not saved_at:
             detail = "Waiting for the first save"
         elif iterm_running:
-            detail = "Saved %s%s%s in %s" % (ago(now - saved_at), DOT, plural(snap_mod.count_agents(snap), "session"),
+            detail = "Saved %s%s%s in %s" % (ago(now - saved_at), DOT, plural(snap_mod.count_restorable(snap), "session"),
                                              plural(len(snap.get("windows", [])), "window"))
         else:
             detail = "iTerm is closed%sSaved %s" % (DOT, ago(now - saved_at))

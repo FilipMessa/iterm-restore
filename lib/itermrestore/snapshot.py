@@ -51,6 +51,27 @@ def count_agents(snap: Optional[dict]) -> int:
     return sum(1 for p in iter_panes(snap) if p.get("kind") in AGENT_KINDS)
 
 
+def is_command_pane(pane: dict) -> bool:
+    """A non-agent pane whose foreground program was allowlisted when the snapshot was taken
+    (`fg_argv` is only ever stored for those)."""
+    return pane.get("kind") not in AGENT_KINDS and bool(pane.get("fg_argv"))
+
+
+def count_commands(snap: Optional[dict]) -> int:
+    return sum(1 for p in iter_panes(snap) if is_command_pane(p))
+
+
+def count_restorable(snap: Optional[dict]) -> int:
+    """Panes worth keeping and restoring: agent sessions plus allowlisted programs."""
+    return count_agents(snap) + count_commands(snap)
+
+
+def counts_text(snap: Optional[dict]) -> str:
+    """"3 agents", or "3 agents, 1 commands" when there are commands (log lines stay as before without)."""
+    n = count_commands(snap)
+    return "%d agents" % count_agents(snap) + (", %d commands" % n if n else "")
+
+
 def same_instance(snap: Optional[dict], cur: Optional[dict]) -> bool:
     """Is the snapshot from the currently running iTerm instance?"""
     if not snap or not cur:
@@ -74,7 +95,9 @@ def signature(snap: Optional[dict]) -> str:
         return ""
     out = []
     for w in snap.get("windows", []):
-        out.append([[(p.get("kind"), p.get("id"), p.get("cwd")) for p in t.get("panes", [])]
+        # fg_argv only when present, so signatures stay as before without a config
+        out.append([[(p.get("kind"), p.get("id"), p.get("cwd")) + ((p["fg_argv"],) if p.get("fg_argv") else ())
+                     for p in t.get("panes", [])]
                     for t in w.get("tabs", [])])
     return json.dumps(out, sort_keys=True)
 
@@ -117,7 +140,7 @@ def guard_decision(new: dict, old: Optional[dict], is_same_instance: bool, guard
     """Decide whether `new` may overwrite `old`. Returns (write: bool, new_guard_state: dict, reason)."""
     if old is None or not is_same_instance:
         return True, {}, "new-instance" if old is not None else "first"
-    if count_agents(new) == 0 and count_agents(old) > 0:
+    if count_restorable(new) == 0 and count_restorable(old) > 0:
         since = guard.get("empty_since") or now
         if now - since >= grace:
             return True, {}, "empty-confirmed"
@@ -126,7 +149,7 @@ def guard_decision(new: dict, old: Optional[dict], is_same_instance: bool, guard
 
 
 def should_rotate(old: Optional[dict], cur_instance: Optional[dict]) -> bool:
-    return old is not None and not same_instance(old, cur_instance) and count_agents(old) > 0
+    return old is not None and not same_instance(old, cur_instance) and count_restorable(old) > 0
 
 
 def history_add(paths: Paths, snap: dict, prefix: str, now: float, keep: int = HISTORY_KEEP) -> Optional[str]:
@@ -311,13 +334,13 @@ def persist(paths: Paths, new: dict, now: float) -> str:
             pass
         history_add(paths, old, "previous", now)
         status.append("rotated")
-        log.info("new iTerm instance (pid %s): previous snapshot (%d agents) -> previous-session.json",
-                 (cur or {}).get("pid"), count_agents(old))
+        log.info("new iTerm instance (pid %s): previous snapshot (%s) -> previous-session.json",
+                 (cur or {}).get("pid"), counts_text(old))
         boot = new.get("boot_time")
         no_reboot = boot is not None and (old.get("saved_at") or 0) >= boot
         if no_reboot and restored_key(paths) != snapshot_key(old):
-            notify("iTerm restore", "Restore previous sessions? (%d agents) Run: iterm-restore"
-                   % count_agents(old))
+            notify("iTerm restore", "Restore previous sessions? (%s) Run: iterm-restore"
+                   % counts_text(old))
             status.append("notified")
         old = None
     is_same = same_instance(old, cur)
@@ -330,11 +353,12 @@ def persist(paths: Paths, new: dict, now: float) -> str:
     if new_guard != guard:
         atomic_write_json(paths.guard, new_guard)
     if not write:
-        log.warning("not overwriting snapshot with %d agents by one without agents (%s)",
-                    count_agents(old), reason)
+        log.warning("not overwriting snapshot with %s by one without agents%s (%s)",
+                    counts_text(old), " or commands" if count_commands(old) else "", reason)
         status.append("held")
         return ",".join(status)
     atomic_write_json(paths.snapshot, new, PRIVATE)
     history_add(paths, new, "snapshot", now)
-    status.append("written:%d-agents" % count_agents(new))
+    status.append("written:%d-agents" % count_agents(new)
+                  + (",%d-commands" % count_commands(new) if count_commands(new) else ""))
     return ",".join(status)
