@@ -91,7 +91,7 @@ def ago(seconds: float) -> str:
 
 
 def restore_view(src: Optional[dict], src_path: Optional[str], counts: Optional[dict]) -> dict:
-    sessions = (counts["resume"] + counts["picker"] + counts.get("command", 0)) if counts else 0
+    sessions = sum(counts.get(name, 0) for name in restore.START_ACTIONS) if counts else 0
     if not src or not counts or counts["tabs"] == 0 or sessions == 0:
         return {"title": "No Sessions to Restore", "enabled": False}
     return {
@@ -108,8 +108,10 @@ def restore_view(src: Optional[dict], src_path: Optional[str], counts: Optional[
 
 
 def view_model(enabled: bool, health: Optional[dict], iterm_running: bool, snap: Optional[dict],
-               restore_info: dict, wake: Optional[float], now: float, log_path: str) -> dict:
-    """Everything the menu shows. Off wins over problems, because off means nothing is expected to run."""
+               restore_info: dict, wake: Optional[float], now: float, log_path: str,
+               sessions: Optional[int] = None) -> dict:
+    """Everything the menu shows. Off wins over problems, because off means nothing is expected to run.
+    `sessions` is what the saved snapshot would restore (`restore.count_plannable`); default: its agents."""
     health = health or {}
     last_good = health.get("ok_at") or health.get("error_since")
     automation_fix = {"title": "Open Automation Settings" + ELLIPSIS, "url": AUTOMATION_SETTINGS_URL}
@@ -133,7 +135,8 @@ def view_model(enabled: bool, health: Optional[dict], iterm_running: bool, snap:
         if not saved_at:
             detail = "Waiting for the first save"
         elif iterm_running:
-            detail = "Saved %s%s%s in %s" % (ago(now - saved_at), DOT, plural(snap_mod.count_restorable(snap), "session"),
+            n = snap_mod.count_agents(snap) if sessions is None else sessions
+            detail = "Saved %s%s%s in %s" % (ago(now - saved_at), DOT, plural(n, "session"),
                                              plural(len(snap.get("windows", [])), "window"))
         else:
             detail = "iTerm is closed%sSaved %s" % (DOT, ago(now - saved_at))
@@ -166,15 +169,18 @@ def status(paths: Paths, now: float) -> dict:
     rows = procs.ps_table()
     cur = procs.find_iterm(rows)
     src_path, src = restore.select_source(paths, cur)
+    allow = config_mod.load(warn=False)  # polled often: a broken config is reported by iterm-restore itself
     counts = None
     if src:
-        allow = config_mod.load(warn=False)  # polled often: a broken config is reported by iterm-restore itself
+        # Scanning processes for running commands is only worth it if the snapshot has any to restart.
+        scan = allow if restore.count_plannable_commands(src, allow) else None
         counts = restore.plan_counts(restore.build_plan(
-            src, restore.running_ids(rows, paths, write_cache=False, allow=allow), allow))
+            src, restore.running_ids(rows, paths, write_cache=False, allow=scan), scan))
     wake = max(filter(None, (wake_time(), procs.boot_time())), default=None)
-    return view_model(is_enabled(), load_json(paths.health), cur is not None,
-                      snap_mod.normalize(load_json(paths.snapshot)), restore_view(src, src_path, counts), wake, now,
-                      paths.log_file("snapshot"))
+    snap = snap_mod.normalize(load_json(paths.snapshot))
+    return view_model(is_enabled(), load_json(paths.health), cur is not None, snap,
+                      restore_view(src, src_path, counts), wake, now, paths.log_file("snapshot"),
+                      restore.count_plannable(snap, allow))
 
 
 def prepare_turn_on(paths: Paths, cur_instance: Optional[dict], now: float) -> None:

@@ -18,13 +18,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     paths = Paths()
     setup_logging("snapshot", paths, args.verbose)
     now = time.time()
+    # warn=False: this runs every minute, and `iterm-restore` reports a broken config itself
+    allow = config.load(warn=False)
     with state_lock(paths, wait=0) as got:
         if not got and not args.print:
             log.info("state locked (restore in progress), skipping this run")
             return 0
         try:
-            # warn=False: this runs every minute, and `iterm-restore` reports a broken config itself
-            new = snapshot.capture(paths, now, write_cache=not args.print, allow=config.load(warn=False))
+            new = snapshot.capture(paths, now, write_cache=not args.print, allow=allow)
         except iterm.AppleScriptError as e:
             # Never overwrite a good snapshot after an AppleScript failure (e.g. -1743 not authorized).
             log.error("AppleScript failed (code %s), snapshot not written: %s", e.code, e)
@@ -46,7 +47,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             json.dump(new, sys.stdout, indent=1, ensure_ascii=False)
             print()
             return 0
-        status = snapshot.persist(paths, new, now)
+        status = snapshot.persist(paths, new, now, allow)
         atomic_write_json(paths.health, {"ok_at": now})
         log.info("snapshot: %d windows, %s", len(new["windows"]), status)
     return 0

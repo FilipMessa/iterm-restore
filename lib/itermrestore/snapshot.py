@@ -61,15 +61,22 @@ def count_commands(snap: Optional[dict]) -> int:
     return sum(1 for p in iter_panes(snap) if is_command_pane(p))
 
 
-def count_restorable(snap: Optional[dict]) -> int:
-    """Panes worth keeping and restoring: agent sessions plus allowlisted programs."""
+def count_stored_restorable(snap: Optional[dict]) -> int:
+    """Panes worth keeping, as stored: agent sessions plus panes with a saved allowlisted program.
+    Used by rotation and the guard. It does not look at the config; what a restore would really
+    start is `restore.count_plannable`."""
     return count_agents(snap) + count_commands(snap)
 
 
-def counts_text(snap: Optional[dict]) -> str:
-    """"3 agents", or "3 agents, 1 commands" when there are commands (log lines stay as before without)."""
-    n = count_commands(snap)
-    return "%d agents" % count_agents(snap) + (", %d commands" % n if n else "")
+def counts_text(snap: Optional[dict], item: str = "{n} {name}", sep: str = ", ") -> str:
+    """Agents, plus commands only when there are any, so output without a config stays as before.
+    Default "3 agents" / "3 agents, 1 commands"; `item` and `sep` give the other spellings
+    ("agents=3 commands=1", "3-agents,1-commands", ...)."""
+    parts = [item.format(n=count_agents(snap), name="agents")]
+    commands = count_commands(snap)
+    if commands:
+        parts.append(item.format(n=commands, name="commands"))
+    return sep.join(parts)
 
 
 def same_instance(snap: Optional[dict], cur: Optional[dict]) -> bool:
@@ -102,17 +109,19 @@ def signature(snap: Optional[dict]) -> str:
     return json.dumps(out, sort_keys=True)
 
 
-def apply_sticky(new: dict, old: Optional[dict], now: float, window: float = STICKY_WINDOW) -> int:
+def apply_sticky(new: dict, old: Optional[dict], now: float, window: float = STICKY_WINDOW,
+                 allow: Optional[config_mod.Config] = None) -> int:
     """If a pane (same iTerm session unique id) had an agent id, or a restartable program (`fg_argv`),
     <= window seconds ago and now shows a plain shell, keep the old entry: the pane was not closed,
-    the program is probably restarting or being killed during shutdown. Returns the number of panes kept."""
+    the program is probably restarting or being killed during shutdown. Returns the number of panes kept.
+    A saved program is only kept while `allow` (the current config) still allows it."""
     if not old:
         return 0
     prev = {}
     for p in iter_panes(old):
         sid = p.get("iterm_session_id")
         if sid and ((p.get("kind") in AGENT_KINDS and p.get("id"))
-                    or (p.get("kind") == "shell" and p.get("fg_argv"))):
+                    or (is_command_pane(p) and allow is not None and allow.allowed_argv(p["fg_argv"]))):
             prev[sid] = p
     kept = 0
     for w in new.get("windows", []):
@@ -123,8 +132,8 @@ def apply_sticky(new: dict, old: Optional[dict], now: float, window: float = STI
                 o = prev.get(p.get("iterm_session_id"))
                 if not o:
                     continue
-                if o.get("kind") == "shell" and p.get("fg_argv"):
-                    continue  # the pane runs another program now, not a bare shell
+                if is_command_pane(p):
+                    continue  # the pane runs an allowlisted program now, which is newer than the old entry
                 last_seen = o.get("seen_at") or old.get("saved_at") or 0
                 if now - last_seen <= window:
                     q = dict(o)
@@ -140,7 +149,7 @@ def guard_decision(new: dict, old: Optional[dict], is_same_instance: bool, guard
     """Decide whether `new` may overwrite `old`. Returns (write: bool, new_guard_state: dict, reason)."""
     if old is None or not is_same_instance:
         return True, {}, "new-instance" if old is not None else "first"
-    if count_restorable(new) == 0 and count_restorable(old) > 0:
+    if count_stored_restorable(new) == 0 and count_stored_restorable(old) > 0:
         since = guard.get("empty_since") or now
         if now - since >= grace:
             return True, {}, "empty-confirmed"
@@ -149,7 +158,7 @@ def guard_decision(new: dict, old: Optional[dict], is_same_instance: bool, guard
 
 
 def should_rotate(old: Optional[dict], cur_instance: Optional[dict]) -> bool:
-    return old is not None and not same_instance(old, cur_instance) and count_restorable(old) > 0
+    return old is not None and not same_instance(old, cur_instance) and count_stored_restorable(old) > 0
 
 
 def history_add(paths: Paths, snap: dict, prefix: str, now: float, keep: int = HISTORY_KEEP) -> Optional[str]:
@@ -233,18 +242,16 @@ def describe_pane(session: dict, tty_procs: List[procs.Proc], sessions_dir: str,
         pane["cwd"] = cwd_of(leader.pid) or (cwd_of(fg[0].pid) if len(fg) > 1 else None)
         if not procs.is_shell(leader.command.split(" ")[0]):
             pane["fg_command"] = leader.command[:200]
-        # Full argv and cwd of the program the shell started (the first non-shell process of the
-        # foreground group: for `npm run dev` that is npm, not the node child it spawned), but only
-        # when the user allowlisted it: argv can hold secrets, and the extra lookup costs an lsof.
+        # Full argv and cwd of the first foreground process the user allowlisted (for `npm run dev`
+        # that is npm, not the node child it spawned). Nothing else is recorded: argv can hold
+        # secrets, and the extra lookup costs an lsof.
         if allow is not None and allow.restore_commands:
             for p in fg:
-                argv = procs.effective_argv(argv_of(p))
-                if not argv or procs.is_shell(argv[0]):
-                    continue
-                if allow.matches(argv):
+                argv = allow.allowed_argv(argv_of(p))
+                if argv:
                     pane["fg_argv"] = argv
                     pane["fg_cwd"] = cwd_of(p.pid)
-                break
+                    break
     elif tty_procs:
         pane["cwd"] = cwd_of(tty_procs[-1].pid)
     return pane
@@ -321,7 +328,7 @@ def restored_key(paths: Paths) -> Optional[str]:
     return data.get("key")
 
 
-def persist(paths: Paths, new: dict, now: float) -> str:
+def persist(paths: Paths, new: dict, now: float, allow: Optional[config_mod.Config] = None) -> str:
     """Apply sticky/guard/rotation rules and write snapshot.json. Returns a short status string."""
     old = normalize(load_json(paths.snapshot))
     cur = new.get("iterm")
@@ -345,7 +352,7 @@ def persist(paths: Paths, new: dict, now: float) -> str:
         old = None
     is_same = same_instance(old, cur)
     if old is not None and is_same:
-        kept = apply_sticky(new, old, now)
+        kept = apply_sticky(new, old, now, allow=allow)
         if kept:
             status.append("sticky=%d" % kept)
     guard = load_json(paths.guard) or {}
@@ -353,12 +360,11 @@ def persist(paths: Paths, new: dict, now: float) -> str:
     if new_guard != guard:
         atomic_write_json(paths.guard, new_guard)
     if not write:
-        log.warning("not overwriting snapshot with %s by one without agents%s (%s)",
-                    counts_text(old), " or commands" if count_commands(old) else "", reason)
+        log.warning("not overwriting snapshot with %s by one without %s (%s)", counts_text(old),
+                    "agents or commands" if count_commands(old) else "agents", reason)
         status.append("held")
         return ",".join(status)
     atomic_write_json(paths.snapshot, new, PRIVATE)
     history_add(paths, new, "snapshot", now)
-    status.append("written:%d-agents" % count_agents(new)
-                  + (",%d-commands" % count_commands(new) if count_commands(new) else ""))
+    status.append("written:" + counts_text(new, "{n}-{name}", ","))
     return ",".join(status)
