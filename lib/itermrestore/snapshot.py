@@ -5,7 +5,7 @@ import socket
 import time
 from typing import Callable, Dict, List, Optional, Set
 
-from . import agents, iterm, procs
+from . import agents, config as config_mod, iterm, procs
 from .util import Paths, atomic_move, atomic_write_json, claude_sessions_dir, codex_home, load_json, log, run, \
     OSASCRIPT
 
@@ -13,6 +13,7 @@ SNAPSHOT_VERSION = 2
 STICKY_WINDOW = 120  # s: keep an agent id if the same pane showed it this recently but now shows a shell
 EMPTY_GRACE = 600  # s: an agent snapshot is only replaced by an agent-less one after this long (same iTerm)
 HISTORY_KEEP = 10
+PRIVATE = 0o600  # snapshots can hold argv of allowlisted programs, so only the user may read them
 AGENT_KINDS = ("claude", "codex")
 
 
@@ -79,15 +80,16 @@ def signature(snap: Optional[dict]) -> str:
 
 
 def apply_sticky(new: dict, old: Optional[dict], now: float, window: float = STICKY_WINDOW) -> int:
-    """If a pane (same iTerm session unique id) had an agent id <= window seconds ago and now shows a
-    plain shell, keep the agent entry: the pane was not closed, the agent is probably restarting or
-    being killed during shutdown. Returns the number of panes kept."""
+    """If a pane (same iTerm session unique id) had an agent id, or a restartable program (`fg_argv`),
+    <= window seconds ago and now shows a plain shell, keep the old entry: the pane was not closed,
+    the program is probably restarting or being killed during shutdown. Returns the number of panes kept."""
     if not old:
         return 0
     prev = {}
     for p in iter_panes(old):
         sid = p.get("iterm_session_id")
-        if sid and p.get("kind") in AGENT_KINDS and p.get("id"):
+        if sid and ((p.get("kind") in AGENT_KINDS and p.get("id"))
+                    or (p.get("kind") == "shell" and p.get("fg_argv"))):
             prev[sid] = p
     kept = 0
     for w in new.get("windows", []):
@@ -98,6 +100,8 @@ def apply_sticky(new: dict, old: Optional[dict], now: float, window: float = STI
                 o = prev.get(p.get("iterm_session_id"))
                 if not o:
                     continue
+                if o.get("kind") == "shell" and p.get("fg_argv"):
+                    continue  # the pane runs another program now, not a bare shell
                 last_seen = o.get("seen_at") or old.get("saved_at") or 0
                 if now - last_seen <= window:
                     q = dict(o)
@@ -139,7 +143,7 @@ def history_add(paths: Paths, snap: dict, prefix: str, now: float, keep: int = H
     while os.path.exists(path):
         path = os.path.join(paths.history_dir, "%s-%s-%d.json" % (prefix, stamp, n))
         n += 1
-    atomic_write_json(path, snap)
+    atomic_write_json(path, snap, PRIVATE)
     names = sorted(n for n in os.listdir(paths.history_dir) if n.startswith(prefix + "-") and n.endswith(".json"))
     for old in names[:-keep] if len(names) > keep else []:
         try:
@@ -156,8 +160,10 @@ def history_add(paths: Paths, snap: dict, prefix: str, now: float, keep: int = H
 def describe_pane(session: dict, tty_procs: List[procs.Proc], sessions_dir: str,
                   resolver: agents.CodexResolver, claimed: Set[str],
                   argv_of: Callable[[procs.Proc], List[str]],
-                  cwd_of: Callable[[int], Optional[str]], now: float) -> dict:
-    """Classify one pane: claude / codex / shell, with cwd, id and the original argv."""
+                  cwd_of: Callable[[int], Optional[str]], now: float,
+                  allow: Optional[config_mod.Config] = None) -> dict:
+    """Classify one pane: claude / codex / shell, with cwd, id and the original argv.
+    `allow` (the user's config) decides whether another foreground program's argv is recorded."""
     pane = {"kind": "shell", "cwd": None, "tty": session.get("tty"),
             "iterm_session_id": session.get("unique_id"), "profile": session.get("profile") or "",
             "seen_at": now}
@@ -202,15 +208,28 @@ def describe_pane(session: dict, tty_procs: List[procs.Proc], sessions_dir: str,
     if fg:
         leader = fg[-1]
         pane["cwd"] = cwd_of(leader.pid) or (cwd_of(fg[0].pid) if len(fg) > 1 else None)
-        if not leader.command.lstrip("-").split(" ")[0].endswith(("zsh", "bash", "fish", "sh")):
+        if not procs.is_shell(leader.command.split(" ")[0]):
             pane["fg_command"] = leader.command[:200]
+        # Full argv and cwd of the program the shell started (the first non-shell process of the
+        # foreground group: for `npm run dev` that is npm, not the node child it spawned), but only
+        # when the user allowlisted it: argv can hold secrets, and the extra lookup costs an lsof.
+        if allow is not None and allow.restore_commands:
+            for p in fg:
+                argv = procs.effective_argv(argv_of(p))
+                if not argv or procs.is_shell(argv[0]):
+                    continue
+                if allow.matches(argv):
+                    pane["fg_argv"] = argv
+                    pane["fg_cwd"] = cwd_of(p.pid)
+                break
     elif tty_procs:
         pane["cwd"] = cwd_of(tty_procs[-1].pid)
     return pane
 
 
 def capture(paths: Paths, now: float, ps_rows: Optional[List[procs.Proc]] = None,
-            windows: Optional[list] = None, write_cache: bool = True) -> Optional[dict]:
+            windows: Optional[list] = None, write_cache: bool = True,
+            allow: Optional[config_mod.Config] = None) -> Optional[dict]:
     """Capture the live state. Returns None when iTerm is not running.
     Raises iterm.AppleScriptError on AppleScript failures (caller must not write anything)."""
     ps_rows = ps_rows if ps_rows is not None else procs.ps_table()
@@ -250,7 +269,7 @@ def capture(paths: Paths, now: float, ps_rows: Optional[List[procs.Proc]] = None
                 for s in t["sessions"]:
                     tty = (s.get("tty") or "").replace("/dev/", "")
                     panes.append(describe_pane(s, ttys.get(tty, []), sessions_dir, resolver, claimed,
-                                               argv_of, cwd_of, now))
+                                               argv_of, cwd_of, now, allow))
                 tabs.append({"title": t.get("title", ""), "custom_title": bool(t.get("custom_title")),
                              "panes": panes})
             out_windows.append({"window_id": w.get("window_id"), "bounds": w.get("bounds"),
@@ -286,6 +305,10 @@ def persist(paths: Paths, new: dict, now: float) -> str:
     status = []
     if should_rotate(old, cur):
         atomic_move(paths.snapshot, paths.previous)
+        try:
+            os.chmod(paths.previous, PRIVATE)
+        except OSError:
+            pass
         history_add(paths, old, "previous", now)
         status.append("rotated")
         log.info("new iTerm instance (pid %s): previous snapshot (%d agents) -> previous-session.json",
@@ -311,7 +334,7 @@ def persist(paths: Paths, new: dict, now: float) -> str:
                     count_agents(old), reason)
         status.append("held")
         return ",".join(status)
-    atomic_write_json(paths.snapshot, new)
+    atomic_write_json(paths.snapshot, new, PRIVATE)
     history_add(paths, new, "snapshot", now)
     status.append("written:%d-agents" % count_agents(new))
     return ",".join(status)

@@ -63,6 +63,10 @@ Check it with `iterm-restore --dry-run --ignore-running`. Details for each step 
     The databases are opened read-only.
   - The original argv is saved so that flags survive a restore (`--model`, `--permission-mode`,
     Codex `-c key=value`, `-p profile`, and others). Only session arguments are removed.
+  - `fg_command` keeps the first 200 characters of the command line of another foreground program,
+    for reference. If the program is on the allowlist (see [Configuration](#configuration)), the
+    full argv (`fg_argv`) and working directory (`fg_cwd`) are saved too. Without a config nothing
+    extra is saved.
   - The result goes to `~/.local/state/iterm-restore/snapshot.json`.
 - **`iterm-restore`** (CLI, and a LaunchAgent at login) opens windows back to front so the frontmost
   window ends up on top. In each tab it uses `write text` to type
@@ -73,8 +77,8 @@ Check it with `iterm-restore --dry-run --ignore-running`. Details for each step 
 - **Panes (splits) are restored as side-by-side vertical splits.** The exact layout (horizontal or
   nested splits, sizes) is not preserved.
 - Only the directory and the Claude or Codex session are restored. Other programs (vim, ssh,
-  `npm run dev`, and so on) are not started. The pane only gets a `cd`. The snapshot records
-  `fg_command` for reference.
+  `npm run dev`, and so on) are not started unless you list them in the config file (see
+  [Configuration](#configuration)). By default the pane only gets a `cd`.
 - The hotkey window is skipped.
 - A tab title is restored only if it was custom (different from the session name). Programs set
   dynamic titles themselves.
@@ -188,6 +192,51 @@ Restore is idempotent. A session that is already running is skipped (Claude by
 are all still running, with nothing to restore, is not opened. An ID that appears several times in
 a snapshot is restored once, and the other occurrences only get a `cd`.
 
+## Configuration
+
+Optional. By default restore starts only Claude Code and Codex sessions. To also restart other
+programs (a dev server, an `ssh` session, a watcher), allowlist them in
+`~/.config/iterm-restore/config.json`. The path can be changed with the `ITERM_RESTORE_CONFIG`
+environment variable.
+
+```json
+{
+  "restore_commands": [
+    ["npm", "run", "dev"],
+    ["make", "watch"],
+    ["ssh"]
+  ]
+}
+```
+
+- Each entry is an argv prefix. A program matches when the basename of its `argv[0]` equals the
+  first token and the next tokens equal the rest of the entry exactly. Extra arguments are allowed
+  and restored: `["ssh"]` matches `ssh -p 2222 host`, and `["npm", "run", "dev"]` matches
+  `npm run dev -- --port 3000` but not `npm run devtools` or `npm run`. The first token must be a
+  bare name, not a path. `ssh` and `/usr/bin/ssh` both match `["ssh"]`.
+- Nothing runs unless it is on the list. The snapshot saves the argv of allowlisted programs only,
+  so a new entry applies from the next snapshot (within a minute) and programs that were already
+  saved without it cannot be restored. The list is checked again at restore time, so removing an
+  entry takes effect even for snapshots that were saved earlier.
+- Agent panes always win. A pane that has a Claude or Codex session is restored as before, and a
+  shell prompt is never "restarted".
+- The command is typed into the pane's login shell as `cd -- '<dir>' && <command>`, with every token
+  quoted for the shell. It runs in the directory where the program was started. Arguments with
+  control characters (newlines and similar) are refused. The pane then only gets a `cd`.
+- A program is skipped when a process with the same argv and the same working directory is already
+  running on any terminal. This keeps a repeated restore from starting a second dev server. Two
+  identical panes in one snapshot are both started, because two `ssh host` panes are legitimate.
+- `iterm-restore --dry-run` lists these commands with the label `ALLOWLISTED COMMAND`.
+- No file means the feature is off, and everything behaves as described above. A file that is not
+  valid JSON, or does not have the shape above, is ignored with a warning in `restore.log`. A single
+  invalid entry is dropped and the rest are kept.
+- Programs that rename themselves (npm shows as `npm run dev`) are matched by their title words, so
+  arguments that contain spaces cannot be restored for those.
+- Automatic restore after a login still needs at least one Claude or Codex session in the snapshot.
+  A snapshot that holds only allowlisted commands can be restored manually with `iterm-restore`.
+- The argv of an allowlisted program is stored in the snapshot files, which are written with mode
+  `0600`. Do not allowlist commands that have secrets on the command line.
+
 ## Menu bar
 
 `install.sh` builds a small native app, `~/Applications/iTerm Restore.app`, and starts it at login.
@@ -292,7 +341,8 @@ bash -n install.sh && bash -n uninstall.sh
 
 The tests do not touch iTerm, `~/.claude`, `~/.codex`, or LaunchAgents. They cover `ps` and argv
 parsing, flag removal, the Codex heuristic on temporary SQLite fixtures, rotation, sticky IDs and
-the guard, history, plan deduplication and idempotency, and AppleScript escaping.
+the guard, history, plan deduplication and idempotency, config loading and allowlisted command
+restore (matching, quoting, idempotency, dry-run output), and AppleScript escaping.
 
 For manual experiments away from real state, set `ITERM_RESTORE_STATE_DIR=/some/tmp/dir`. The
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` environment variables change where Claude and Codex data is

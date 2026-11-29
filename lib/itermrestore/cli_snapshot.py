@@ -5,7 +5,7 @@ import sys
 import time
 from typing import List, Optional
 
-from . import iterm, snapshot
+from . import config, iterm, snapshot
 from .util import Paths, atomic_write_json, load_json, log, setup_logging, state_lock
 
 
@@ -23,7 +23,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             log.info("state locked (restore in progress), skipping this run")
             return 0
         try:
-            new = snapshot.capture(paths, now, write_cache=not args.print)
+            # warn=False: this runs every minute, and `iterm-restore` reports a broken config itself
+            new = snapshot.capture(paths, now, write_cache=not args.print, allow=config.load(warn=False))
         except iterm.AppleScriptError as e:
             # Never overwrite a good snapshot after an AppleScript failure (e.g. -1743 not authorized).
             log.error("AppleScript failed (code %s), snapshot not written: %s", e.code, e)

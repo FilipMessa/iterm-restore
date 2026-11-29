@@ -112,13 +112,16 @@ def _fsync_dir(path: str) -> None:
         pass
 
 
-def atomic_write_json(path: str, data: Any) -> None:
-    """Write JSON via tmp file + flush + fsync + os.replace so readers never see a partial file."""
+def atomic_write_json(path: str, data: Any, mode: Optional[int] = None) -> None:
+    """Write JSON via tmp file + flush + fsync + os.replace so readers never see a partial file.
+    `mode` (e.g. 0o600) sets the file permissions; the default keeps the umask's."""
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
     tmp = "%s.tmp.%d" % (path, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8") as f:
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
             json.dump(data, f, indent=1, ensure_ascii=False)
             f.write("\n")
             f.flush()

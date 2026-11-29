@@ -166,3 +166,20 @@ def pid_alive(procs_by_pid: Dict[int, Proc], pid: int) -> bool:
 
 def basename(path: str) -> str:
     return os.path.basename(path.rstrip("/")) if path else ""
+
+
+SHELL_NAMES = frozenset(("sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"))
+
+
+def is_shell(argv0: str) -> bool:
+    """Is this program name (argv[0], possibly a login shell like "-zsh") a shell?"""
+    return basename(argv0.lstrip("-")) in SHELL_NAMES
+
+
+def effective_argv(argv: List[str]) -> List[str]:
+    """Programs like npm set their process title to their command line, which overwrites argv in
+    place: KERN_PROCARGS2 then shows ["npm run dev", "", ""]. Recover the words from the title
+    (whitespace split, so arguments that contain spaces cannot be recovered)."""
+    if len(argv) > 1 and argv[0].split() != [argv[0]] and not any(argv[1:]):
+        return argv[0].split()
+    return list(argv)
