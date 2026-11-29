@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tool targets the system Python, so test with it rather than a setup-python one.
+      - name: Unit tests (system Python)
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Shell syntax
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh
+
+      - name: Plists
+        run: plutil -lint menubar/Info.plist
+
+      - name: Build menu bar app
+        run: swiftc -O -framework AppKit menubar/main.swift -o "$RUNNER_TEMP/iterm-restore-menubar"

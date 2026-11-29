@@ -19,11 +19,10 @@ works when several sessions run in the same directory.
 
 ## Quick install
 
-On a Mac with iTerm2, [GitHub CLI](https://cli.github.com) (`brew install gh`, then `gh auth login`)
-and the Xcode Command Line Tools (`xcode-select --install`):
+On a Mac with iTerm2 and the Xcode Command Line Tools (`xcode-select --install`):
 
 ```sh
-gh repo clone FilipMessa/iterm-restore ~/projects/iterm-restore && ~/projects/iterm-restore/install.sh
+git clone https://github.com/FilipMessa/iterm-restore.git ~/projects/iterm-restore && ~/projects/iterm-restore/install.sh
 ```
 
 Then do the two one-time steps the script cannot do for you:
@@ -92,11 +91,10 @@ Check it with `iterm-restore --dry-run --ignore-running`. Details for each step 
 
 ## Installation step by step
 
-1. **Get the code.** The repository is private, so clone it with your GitHub account:
+1. **Get the code:**
 
    ```sh
-   gh repo clone FilipMessa/iterm-restore ~/projects/iterm-restore
-   # or: git clone https://github.com/FilipMessa/iterm-restore.git ~/projects/iterm-restore
+   git clone https://github.com/FilipMessa/iterm-restore.git ~/projects/iterm-restore
    cd ~/projects/iterm-restore
    ```
 
@@ -285,6 +283,8 @@ Then, manually:
 
 ## Development and tests
 
+[![CI](https://github.com/FilipMessa/iterm-restore/actions/workflows/ci.yml/badge.svg)](https://github.com/FilipMessa/iterm-restore/actions/workflows/ci.yml)
+
 ```sh
 python3 -m unittest discover -s tests -v
 bash -n install.sh && bash -n uninstall.sh
@@ -297,3 +297,7 @@ the guard, history, plan deduplication and idempotency, and AppleScript escaping
 For manual experiments away from real state, set `ITERM_RESTORE_STATE_DIR=/some/tmp/dir`. The
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` environment variables change where Claude and Codex data is
 read from.
+
+## License
+
+[MIT](LICENSE)
