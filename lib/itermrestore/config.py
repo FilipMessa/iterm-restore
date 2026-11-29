@@ -7,10 +7,11 @@ import json
 import os
 from typing import List, Optional
 
-from .procs import basename
+from .procs import basename, effective_argv, is_shell
 from .util import home, log
 
 ENV_VAR = "ITERM_RESTORE_CONFIG"
+KNOWN_KEYS = ("restore_commands",)
 
 
 def config_path() -> str:
@@ -23,9 +24,8 @@ class Config:
     the prefix are fine (["ssh"] allows `ssh host`), a partial token is not (["npm","run","dev"] does
     not allow `npm run devtools`, and `npm run` alone is shorter than the entry)."""
 
-    def __init__(self, restore_commands: Optional[List[List[str]]] = None, path: Optional[str] = None):
+    def __init__(self, restore_commands: Optional[List[List[str]]] = None):
         self.restore_commands = restore_commands or []
-        self.path = path
 
     def matches(self, argv: Optional[List[str]]) -> bool:
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or not argv[0]:
@@ -35,6 +35,16 @@ class Config:
             if name == entry[0] and argv[1:len(entry)] == entry[1:]:
                 return True
         return False
+
+    def allowed_argv(self, argv) -> Optional[List[str]]:
+        """The one place that decides "may this program be recorded or restarted?": argv (with a
+        renamed process title undone) if it is a non-shell program on the allowlist, else None."""
+        if not self.restore_commands or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            return None
+        argv = effective_argv(argv)
+        if not argv or is_shell(argv[0]) or not self.matches(argv):
+            return None
+        return argv
 
 
 def _parse_entry(entry) -> Optional[List[str]]:
@@ -54,14 +64,18 @@ def load(path: Optional[str] = None, warn: bool = True) -> Config:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
-        return Config(path=path)
+        return Config()
     except (OSError, ValueError) as e:
         complain("ignoring config %s: %s", path, e)
-        return Config(path=path)
-    raw = data.get("restore_commands", []) if isinstance(data, dict) else None
+        return Config()
+    if isinstance(data, dict):
+        for key in data:
+            if key not in KNOWN_KEYS:  # catches typos such as "restore_command"
+                complain("config %s: unknown key %r ignored (known: %s)", path, key, ", ".join(KNOWN_KEYS))
+    raw = data.get("restore_commands") if isinstance(data, dict) else None
     if not isinstance(raw, list):
         complain("ignoring config %s: expected an object with a \"restore_commands\" list", path)
-        return Config(path=path)
+        return Config()
     entries = []
     for i, entry in enumerate(raw):
         parsed = _parse_entry(entry)
@@ -70,4 +84,4 @@ def load(path: Optional[str] = None, warn: bool = True) -> Config:
                      "first item is a bare program name)", path, i)
         else:
             entries.append(parsed)
-    return Config(entries, path)
+    return Config(entries)

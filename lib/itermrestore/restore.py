@@ -1,12 +1,11 @@
 """Restore planning (pure) and execution, plus the `iterm-restore` CLI."""
 import argparse
-import json
 import os
 import re
 import shlex
 import sys
 import time
-from typing import List, Optional, Set, Tuple
+from typing import Any, List, Optional, Set, Tuple
 
 from . import agents, config as config_mod, iterm, procs
 from . import snapshot as snap_mod
@@ -14,7 +13,13 @@ from .util import Paths, atomic_write_json, claude_sessions_dir, codex_home, loa
     state_lock
 
 OLD_BEFORE_BOOT_WARN = 3600  # s
-LIVE_ACTIONS = {"resume", "picker", "command"}  # actions that start something (a tab with one is never skipped)
+# Pane actions, in the order the summary lists them: (name, label, starts something, only shown if non-zero).
+# A tab with an action that starts something is never skipped as "already running".
+ACTIONS = (("resume", "resume", True, False), ("picker", "picker", True, False), ("cd", "cd", False, False),
+           ("skip-running", "skipped (running)", False, False),
+           ("command", "allowlisted commands", True, True))
+START_ACTIONS = tuple(a[0] for a in ACTIONS if a[2])
+RunKey = Tuple[Any, ...]  # in the `running` set: ("claude", id), ("codex", id) or ("cmd", argv tuple, cwd)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 EXIT_PERMISSION = 6  # read by menubar/main.swift
 EXIT_SOURCE_CHANGED = 7
@@ -34,9 +39,9 @@ def shell_line(cwd: Optional[str], argv: Optional[List[str]]) -> str:
     return " && ".join(parts)
 
 
-def command_key(argv: List[str], cwd: Optional[str]) -> Tuple[str, str]:
+def command_key(argv: List[str], cwd: Optional[str]) -> RunKey:
     """Identity of an allowlisted program in the `running` set: same argv and same cwd."""
-    return "cmd", json.dumps([list(argv), cwd])
+    return "cmd", tuple(argv), cwd
 
 
 def safe_argv(argv) -> bool:
@@ -46,15 +51,12 @@ def safe_argv(argv) -> bool:
             and all(isinstance(a, str) and not _CTRL_RE.search(a) for a in argv))
 
 
-def plan_command(pane: dict, res: dict, running: Set[Tuple[str, str]],
-                 allow: Optional[config_mod.Config]) -> None:
+def plan_command(pane: dict, res: dict, running: Set[RunKey], allow: Optional[config_mod.Config]) -> None:
     """Non-agent pane whose saved foreground program is on the user's allowlist: restart it.
     The allowlist is checked here, at restore time, so editing the snapshot cannot run anything else."""
-    argv = pane.get("fg_argv")
-    if allow is None or not argv or not allow.matches(argv):
-        return
-    if procs.is_shell(argv[0]):
-        return  # the login shell itself is never "restarted"
+    argv = allow.allowed_argv(pane.get("fg_argv")) if allow is not None else None
+    if not argv:
+        return  # not allowlisted (any more), or a shell: the login shell itself is never "restarted"
     cwd = pane.get("fg_cwd") or pane.get("cwd")
     if not safe_argv(argv):
         res["note"] = "allowlisted command has unprintable characters, not restarted"
@@ -67,7 +69,7 @@ def plan_command(pane: dict, res: dict, running: Set[Tuple[str, str]],
                    note="restarts the program that was running")
 
 
-def plan_pane(pane: dict, running: Set[Tuple[str, str]], seen: Set[Tuple[str, str]],
+def plan_pane(pane: dict, running: Set[RunKey], seen: Set[RunKey],
               allow: Optional[config_mod.Config] = None) -> dict:
     """Decide what to do for one saved pane.
 
@@ -112,14 +114,14 @@ def plan_pane(pane: dict, running: Set[Tuple[str, str]], seen: Set[Tuple[str, st
     return res
 
 
-def build_plan(snap: dict, running: Set[Tuple[str, str]],
+def build_plan(snap: dict, running: Set[RunKey],
                allow: Optional[config_mod.Config] = None) -> List[dict]:
     """Restore plan in creation order: windows back-to-front (front window is created last).
 
     A tab/window whose agents are all still running (and that has nothing to resume) is skipped,
     because it most likely still exists - that keeps a repeated restore free of duplicates.
     """
-    seen = set()  # type: Set[Tuple[str, str]]
+    seen = set()  # type: Set[RunKey]
     windows = list(snap.get("windows", []))
     planned = []
     # Plan in z-order (front first) so the frontmost occurrence of a duplicate id gets resumed,
@@ -129,11 +131,11 @@ def build_plan(snap: dict, running: Set[Tuple[str, str]],
         for ti, t in enumerate(w.get("tabs", [])):
             panes = [plan_pane(p, running, seen, allow) for p in t.get("panes", [])]
             acts = {p["action"] for p in panes}
-            skip = "skip-running" in acts and not acts & LIVE_ACTIONS
+            skip = "skip-running" in acts and not acts & set(START_ACTIONS)
             tabs.append({"index": ti, "title": t.get("title") if t.get("custom_title") else None,
                          "panes": panes, "skip": skip})
         acts = {p["action"] for t in tabs for p in t["panes"]}
-        wskip = (not tabs) or ("skip-running" in acts and not acts & LIVE_ACTIONS)
+        wskip = (not tabs) or ("skip-running" in acts and not acts & set(START_ACTIONS))
         live_tabs = [t for t in tabs if not t["skip"]]
         if not live_tabs:
             wskip = True
@@ -150,7 +152,7 @@ def build_plan(snap: dict, running: Set[Tuple[str, str]],
 
 
 def plan_counts(plan: List[dict]) -> dict:
-    c = {"windows": 0, "tabs": 0, "resume": 0, "picker": 0, "command": 0, "cd": 0, "skip-running": 0}
+    c = dict.fromkeys(("windows", "tabs") + tuple(a[0] for a in ACTIONS), 0)
     for w in plan:
         if not w["skip"]:
             c["windows"] += 1
@@ -162,6 +164,13 @@ def plan_counts(plan: List[dict]) -> dict:
                 if key:
                     c[key] += 1
     return c
+
+
+def plan_summary(c: dict) -> str:
+    """The `Total:` line. Counts of optional actions (allowlisted commands) only show up when non-zero."""
+    parts = ["windows %d" % c["windows"], "tabs %d" % c["tabs"]]
+    parts += ["%s %d" % (label, c[name]) for name, label, _, optional in ACTIONS if c[name] or not optional]
+    return "Total: " + ", ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -180,12 +189,17 @@ def select_source(paths: Paths, cur_instance: Optional[dict]) -> Tuple[Optional[
     return None, None
 
 
-def count_restorable(src: Optional[dict], allow: Optional[config_mod.Config] = None) -> int:
-    """Agent panes plus panes that would really plan as a `command` with the current config (the
-    allowlist is checked again at restore time, so a removed entry does not count)."""
-    commands = sum(1 for p in snap_mod.iter_panes(src)
-                   if snap_mod.is_command_pane(p) and plan_pane(p, set(), set(), allow)["action"] == "command")
-    return snap_mod.count_agents(src) + commands
+def count_plannable_commands(src: Optional[dict], allow: Optional[config_mod.Config] = None) -> int:
+    """Saved programs that would really plan as a `command` with the current config (the allowlist is
+    checked again at restore time, so an entry removed since the snapshot does not count)."""
+    return sum(1 for p in snap_mod.iter_panes(src)
+               if snap_mod.is_command_pane(p) and plan_pane(p, set(), set(), allow)["action"] == "command")
+
+
+def count_plannable(src: Optional[dict], allow: Optional[config_mod.Config] = None) -> int:
+    """What a restore would start (used by `--auto` and the menu): agent panes plus plannable commands.
+    The stored-only count used by rotation and the guard is `snapshot.count_stored_restorable`."""
+    return snap_mod.count_agents(src) + count_plannable_commands(src, allow)
 
 
 def auto_decision(src: Optional[dict], boot: Optional[float], restored_key: Optional[str],
@@ -193,7 +207,7 @@ def auto_decision(src: Optional[dict], boot: Optional[float], restored_key: Opti
     """Automatic restore at login only after a reboot, and only once per snapshot."""
     if not src:
         return False, "no snapshot"
-    if count_restorable(src, allow) == 0:
+    if count_plannable(src, allow) == 0:
         return False, ("snapshot has no agents and no commands allowed by the config"
                        if snap_mod.count_commands(src) else "snapshot has no agents")
     if boot is None:
@@ -206,7 +220,7 @@ def auto_decision(src: Optional[dict], boot: Optional[float], restored_key: Opti
 
 
 def running_ids(ps_rows: List[procs.Proc], paths: Paths, write_cache: bool,
-                allow: Optional[config_mod.Config] = None) -> Set[Tuple[str, str]]:
+                allow: Optional[config_mod.Config] = None) -> Set[RunKey]:
     by_pid = {p.pid: p for p in ps_rows}
     ids = {("claude", i) for i in agents.running_claude_ids(claude_sessions_dir(), by_pid)}
     cache = load_json(paths.codex_cache) or {}
@@ -230,14 +244,14 @@ def running_ids(ps_rows: List[procs.Proc], paths: Paths, write_cache: bool,
     return ids
 
 
-def running_commands(ps_rows: List[procs.Proc], allow: config_mod.Config) -> Set[Tuple[str, str]]:
+def running_commands(ps_rows: List[procs.Proc], allow: config_mod.Config) -> Set[RunKey]:
     """Allowlisted programs already running on any tty, keyed by (argv, cwd)."""
-    out = set()  # type: Set[Tuple[str, str]]
+    out = set()  # type: Set[RunKey]
     for p in ps_rows:
         if not p.tty or p.tty in ("??", "-"):
             continue
-        argv = procs.effective_argv(procs.proc_argv(p.pid, p.command))
-        if argv and not procs.is_shell(argv[0]) and allow.matches(argv):
+        argv = allow.allowed_argv(procs.proc_argv(p.pid, p.command))
+        if argv:
             out.add(command_key(argv, procs.cwd_of(p.pid)))
     return out
 
@@ -342,10 +356,9 @@ def cmd_list(paths: Paths) -> int:
             continue
         tabs = sum(len(w.get("tabs", [])) for w in s["windows"])
         inst = s.get("iterm") or {}
-        n_cmd = snap_mod.count_commands(s)
-        print("  %-60s %s  windows=%d tabs=%d agents=%d%s  iTerm pid=%s" % (
+        print("  %-60s %s  windows=%d tabs=%d %s  iTerm pid=%s" % (
             os.path.relpath(f, paths.state_dir), fmt_time(s.get("saved_at")), len(s["windows"]), tabs,
-            snap_mod.count_agents(s), (" commands=%d" % n_cmd) if n_cmd else "", inst.get("pid", "?")))
+            snap_mod.counts_text(s, "{name}={n}", " "), inst.get("pid", "?")))
     return 0
 
 
@@ -374,12 +387,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     paths = Paths()
     setup_logging("restore", paths, args.verbose)
-    allow = config_mod.load()
     if args.status_json or args.turn_on or args.turn_off:
         from . import service  # imported here because service builds on this module
         return service.main(paths, args.turn_on, args.turn_off)
     if args.list:
         return cmd_list(paths)
+    # Loaded only now: the menu bar polls --status-json, and a broken config must not warn every time.
+    allow = config_mod.load()
 
     ps_rows = procs.ps_table()
     cur = procs.find_iterm(ps_rows)
@@ -409,9 +423,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
     saved = src.get("saved_at")
-    n_cmd = snap_mod.count_commands(src)
-    print("Source: %s (saved %s, agents: %d%s)" % (src_path, fmt_time(saved), snap_mod.count_agents(src),
-                                                   (", commands: %d" % n_cmd) if n_cmd else ""))
+    print("Source: %s (saved %s, %s)" % (src_path, fmt_time(saved), snap_mod.counts_text(src, "{name}: {n}")))
     if saved and boot and saved < boot - OLD_BEFORE_BOOT_WARN:
         msg = ("Warning: snapshot is %.1f h older than the last boot (%s) and may be stale."
                % ((boot - saved) / 3600.0, fmt_time(boot)))
@@ -421,15 +433,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("Note: snapshot is in the old format (no argv, bounds, or tab titles).")
 
     if allow.restore_commands:
-        print("Config: %s (%d allowlisted commands)" % (allow.path, len(allow.restore_commands)))
+        print("Config: %s (%d allowlisted commands)" % (config_mod.config_path(), len(allow.restore_commands)))
     running = set() if args.ignore_running else running_ids(ps_rows, paths, write_cache=not args.dry_run,
                                                             allow=allow)
     plan = build_plan(src, running, allow)
     c = plan_counts(plan)
     print_plan(plan, show_scripts=args.verbose and args.dry_run, pane_delay=args.pane_delay)
-    print("Total: windows %(windows)d, tabs %(tabs)d, resume %(resume)d, picker %(picker)d, cd %(cd)d, "
-          "skipped (running) %(skip-running)d" % c
-          + (", allowlisted commands %d" % c["command"] if c["command"] else ""))
+    print(plan_summary(c))
 
     if args.dry_run:
         print("--dry-run: nothing was opened.")

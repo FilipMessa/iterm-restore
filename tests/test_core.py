@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
@@ -469,13 +470,40 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(c.restore_commands, [], raw)
 
     def test_valid(self):
-        path = write_config(self.d, {"restore_commands": [["npm", "run", "dev"], ["ssh"]], "future_key": 1})
+        path = write_config(self.d, {"restore_commands": [["npm", "run", "dev"], ["ssh"]]})
         c = config.load(path)
         self.assertEqual(c.restore_commands, [["npm", "run", "dev"], ["ssh"]])
-        self.assertEqual(c.path, path)
 
-    def test_empty_object_is_off_without_warning(self):
-        self.assertEqual(config.load(write_config(self.d, {})).restore_commands, [])
+    def test_missing_key_warns(self):
+        for data in ({}, {"restore_command": [["ssh"]]}):  # the second is a typo
+            with self.assertLogs("iterm-restore", level="WARNING") as cm:
+                c = config.load(write_config(self.d, data))
+            self.assertEqual(c.restore_commands, [])
+            self.assertTrue(any("restore_commands" in r.getMessage() for r in cm.records), data)
+        with self.assertLogs("iterm-restore", level="WARNING") as cm:
+            config.load(write_config(self.d, {"restore_command": [["ssh"]]}))
+        self.assertTrue(any("restore_command'" in r.getMessage() and "unknown key" in r.getMessage()
+                            for r in cm.records))
+        with self.assertRaises(AssertionError):  # quiet mode (menu bar, snapshot): no warning
+            with self.assertLogs("iterm-restore", level="WARNING"):
+                config.load(write_config(self.d, {}), warn=False)
+
+    def test_unknown_key_warns_but_keeps_valid_entries(self):
+        path = write_config(self.d, {"restore_commands": [["ssh"]], "future_key": 1})
+        with self.assertLogs("iterm-restore", level="WARNING") as cm:
+            c = config.load(path)
+        self.assertEqual(c.restore_commands, [["ssh"]])
+        self.assertEqual(len(cm.records), 1)
+        self.assertIn("future_key", cm.records[0].getMessage())
+
+    def test_allowed_argv(self):
+        c = cfg(["npm", "run", "dev"], ["ssh"])
+        self.assertEqual(c.allowed_argv(["ssh", "h"]), ["ssh", "h"])
+        self.assertEqual(c.allowed_argv(["npm run dev", "", ""]), ["npm", "run", "dev"])  # renamed title undone
+        for bad in (["vim"], ["zsh"], ["-zsh"], [], None, "ssh", ["ssh", 1], [""]):
+            self.assertIsNone(c.allowed_argv(bad), bad)
+        self.assertIsNone(cfg(["zsh"]).allowed_argv(["zsh"]))  # a shell is never allowed
+        self.assertIsNone(cfg().allowed_argv(["ssh"]))
 
     def test_invalid_entries_dropped_others_kept(self):
         path = write_config(self.d, {"restore_commands": [["ssh"], [], "make watch", [1, 2], [""],
@@ -655,12 +683,32 @@ class TestSnapshotArgv(unittest.TestCase):
         old = mk_snap(1000, 100, "L1", [[generic(["ssh", "h"])]])
         old["windows"][0]["tabs"][0]["panes"][0]["seen_at"] = 1000
         new = mk_snap(1060, 100, "L1", [[shell()]])
-        self.assertEqual(snapshot.apply_sticky(new, old, 1060), 1)
+        allow = cfg(["ssh"])
+        self.assertEqual(snapshot.apply_sticky(new, old, 1060, allow=allow), 1)
         self.assertEqual(new["windows"][0]["tabs"][0]["panes"][0]["fg_argv"], ["ssh", "h"])
         other = mk_snap(1060, 100, "L1", [[generic(["vim", "x"])]])  # now runs something else: not overwritten
-        self.assertEqual(snapshot.apply_sticky(other, old, 1060), 0)
+        self.assertEqual(snapshot.apply_sticky(other, old, 1060, allow=allow), 0)
         late = mk_snap(1300, 100, "L1", [[shell()]])
-        self.assertEqual(snapshot.apply_sticky(late, old, 1300), 0)
+        self.assertEqual(snapshot.apply_sticky(late, old, 1300, allow=allow), 0)
+
+    def test_sticky_drops_commands_the_config_no_longer_allows(self):
+        old = mk_snap(1000, 100, "L1", [[generic(["ssh", "h"])]])
+        old["windows"][0]["tabs"][0]["panes"][0]["seen_at"] = 1000
+        for allow in (None, cfg(), cfg(["make"])):
+            new = mk_snap(1060, 100, "L1", [[shell()]])
+            self.assertEqual(snapshot.apply_sticky(new, old, 1060, allow=allow), 0)
+            self.assertNotIn("fg_argv", new["windows"][0]["tabs"][0]["panes"][0])
+
+    def test_sticky_agent_replaced_by_command_keeps_the_command(self):
+        old = mk_snap(1000, 100, "L1", [[claude("a", seen=1000)]])
+        new = mk_snap(1060, 100, "L1", [[generic(["ssh", "h"])]])  # claude ended, user started an allowed program
+        self.assertEqual(snapshot.apply_sticky(new, old, 1060, allow=cfg(["ssh"])), 0)
+        pane = new["windows"][0]["tabs"][0]["panes"][0]
+        self.assertEqual((pane["kind"], pane["fg_argv"]), ("shell", ["ssh", "h"]))
+        # a not allowlisted program (no fg_argv) behaves as before: the agent entry is kept
+        new2 = mk_snap(1060, 100, "L1", [[shell()]])
+        self.assertEqual(snapshot.apply_sticky(new2, old, 1060, allow=cfg(["ssh"])), 1)
+        self.assertEqual(new2["windows"][0]["tabs"][0]["panes"][0]["id"], "a")
 
 
 class TestCommandRestore(unittest.TestCase):
@@ -824,14 +872,22 @@ class TestCommandRestore(unittest.TestCase):
     def test_counts(self):
         s = mk_snap(1, 1, "L", [[claude("A")], [generic(["ssh", "h"])], [shell()], [generic(["vim"])]])
         s["windows"][0]["tabs"][3]["panes"][0].pop("fg_argv")  # not allowlisted at snapshot time: not stored
-        self.assertEqual((snapshot.count_agents(s), snapshot.count_commands(s), snapshot.count_restorable(s)),
+        self.assertEqual((snapshot.count_agents(s), snapshot.count_commands(s), snapshot.count_stored_restorable(s)),
                          (1, 1, 2))
         self.assertEqual(snapshot.counts_text(s), "1 agents, 1 commands")
         self.assertEqual(snapshot.counts_text(mk_snap(1, 1, "L", [[claude("A")]])), "1 agents")  # unchanged
+        # the other spellings used in logs, --list and the Source line
+        self.assertEqual(snapshot.counts_text(s, "{n}-{name}", ","), "1-agents,1-commands")
+        self.assertEqual(snapshot.counts_text(s, "{name}={n}", " "), "agents=1 commands=1")
+        self.assertEqual(snapshot.counts_text(s, "{name}: {n}"), "agents: 1, commands: 1")
+        none = mk_snap(1, 1, "L", [[claude("A")]])
+        self.assertEqual(snapshot.counts_text(none, "{n}-{name}", ","), "1-agents")
+        self.assertEqual(snapshot.counts_text(none, "{name}={n}", " "), "agents=1")
+        self.assertEqual(snapshot.counts_text(none, "{name}: {n}"), "agents: 1")
         # an agent pane that also carries fg_argv counts once, as an agent
         both = claude("A")
         both["fg_argv"] = ["ssh"]
-        self.assertEqual(snapshot.count_restorable(mk_snap(1, 1, "L", [[both]])), 1)
+        self.assertEqual(snapshot.count_stored_restorable(mk_snap(1, 1, "L", [[both]])), 1)
 
     def test_signature_distinguishes_commands(self):
         a = mk_snap(1, 1, "L", [[generic(["ssh", "a"])]])
@@ -860,13 +916,24 @@ class TestCommandRestore(unittest.TestCase):
         # a snapshot with an agent still restores, whatever the config says
         mixed = mk_snap(1000, 1, "L", [[generic(["npm", "run", "dev"])], [claude("A")]])
         self.assertTrue(restore.auto_decision(mixed, 2000, None, None)[0])
-        self.assertEqual(restore.count_restorable(mixed, None), 1)
-        self.assertEqual(restore.count_restorable(mixed, cfg(["npm", "run", "dev"])), 2)
+        self.assertEqual(restore.count_plannable(mixed, None), 1)
+        self.assertEqual(restore.count_plannable(mixed, cfg(["npm", "run", "dev"])), 2)
+        self.assertEqual(snapshot.count_stored_restorable(mixed), 2)  # stored count ignores the config
 
     def test_auto_decision_command_already_running_is_not_a_blocker_here(self):
         # idempotency is the plan's job: auto_decision only says "there is something restorable"
         s = mk_snap(1000, 1, "L", [[generic(["ssh", "h"], fg_cwd="/p")]])
         self.assertTrue(restore.auto_decision(s, 2000, None, cfg(["ssh"]))[0])
+
+    def test_plan_summary_and_actions(self):
+        c = restore.plan_counts(restore.build_plan(mk_snap(1, 1, "L", [[claude("A")], [shell()], [claude("B")]]),
+                                                   {("claude", "B")}))
+        self.assertEqual(restore.plan_summary(c), "Total: windows 1, tabs 2, resume 1, picker 0, cd 1, "
+                                                  "skipped (running) 1")  # byte-identical to the old line
+        self.assertEqual(set(c), {"windows", "tabs"} | {a[0] for a in restore.ACTIONS})
+        c["command"] = 2
+        self.assertTrue(restore.plan_summary(c).endswith(", allowlisted commands 2"))
+        self.assertEqual(restore.START_ACTIONS, ("resume", "picker", "command"))
 
     def test_menu_counts_commands_as_sessions(self):
         counts = {"windows": 1, "tabs": 1, "resume": 0, "picker": 0, "command": 1, "cd": 0, "skip-running": 0}
@@ -929,6 +996,19 @@ class TestCommandOnlyPersist(unittest.TestCase):
             self.assertIsNotNone(snapshot.history_add(self.paths, mk_snap(i, 1, "L", [[generic(["ssh", prog])]]),
                                                       "snapshot", 5000 + i))
 
+    def test_persist_sticky_follows_the_config(self):
+        old = mk_snap(1000, 100, "L1", [[generic(["ssh", "h"])]])
+        old["windows"][0]["tabs"][0]["panes"][0]["seen_at"] = 1000
+        for allow, kept in ((cfg(["ssh"]), True), (None, False)):
+            atomic_write_json(self.paths.snapshot, old)
+            status = snapshot.persist(self.paths, mk_snap(1060, 100, "L1", [[shell()]]), 1060, allow)
+            self.assertEqual("sticky=1" in status, kept, status)
+            if kept:
+                self.assertEqual(load_json(self.paths.snapshot)["windows"][0]["tabs"][0]["panes"][0]["fg_argv"],
+                                 ["ssh", "h"])
+            else:
+                self.assertIn("held", status)  # nothing carried over: the guard keeps the old file instead
+
     def test_no_config_behaviour_unchanged(self):
         # agent-only snapshots take exactly the old paths
         atomic_write_json(self.paths.snapshot, mk_snap(1000, 100, "L1", [[claude("a", seen=1000)]]))
@@ -937,8 +1017,79 @@ class TestCommandOnlyPersist(unittest.TestCase):
 
     def test_menu_detail_counts_commands(self):
         s = mk_snap(1000, 100, "L1", [[claude("A")], [generic(["ssh", "h"])]])
-        vm = service.view_model(True, {"ok_at": 1000}, True, s, {"enabled": False}, None, 1010, "/log")
-        self.assertIn("2 sessions", vm["detail"])
+        def detail(allow):
+            return service.view_model(True, {"ok_at": 1000}, True, s, {"enabled": False}, None, 1010, "/log",
+                                      restore.count_plannable(s, allow))["detail"]
+        self.assertIn("2 sessions", detail(cfg(["ssh"])))
+        # the menu agrees with the plan: without the entry the command is not a session
+        self.assertIn("1 session ", detail(cfg()) + " ")
+        self.assertIn("1 session ", detail(None) + " ")
+
+class TestConfigLoadingSites(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.old_env = os.environ.get(config.ENV_VAR)
+        os.environ[config.ENV_VAR] = write_config(self.d, "{broken", raw=True)
+
+    def tearDown(self):
+        if self.old_env is None:
+            os.environ.pop(config.ENV_VAR, None)
+        else:
+            os.environ[config.ENV_VAR] = self.old_env
+        shutil.rmtree(self.d)
+
+    def test_menu_bar_commands_do_not_load_the_config(self):
+        # the menu bar polls --status-json; a broken config must not log a warning every time
+        for flag in ("--status-json", "--turn-on", "--turn-off"):
+            with mock.patch.object(restore.config_mod, "load") as load, \
+                    mock.patch.object(restore, "setup_logging"), \
+                    mock.patch("itermrestore.service.main", return_value=0) as svc:
+                self.assertEqual(restore.main([flag]), 0)
+            load.assert_not_called()
+            svc.assert_called_once()
+
+    def test_list_does_not_load_the_config_either(self):
+        with mock.patch.object(restore.config_mod, "load") as load, \
+                mock.patch.object(restore, "setup_logging"), mock.patch.object(restore, "cmd_list", return_value=0):
+            restore.main(["--list"])
+        load.assert_not_called()
+
+    def test_service_status_is_quiet_with_a_broken_config(self):
+        paths = Paths(self.d)
+        atomic_write_json(paths.snapshot, mk_snap(1000, 1, "L", [[generic(["ssh", "h"])]]))
+        with mock.patch.object(service.procs, "ps_table", return_value=[]), \
+                mock.patch.object(service, "is_enabled", return_value=True), \
+                mock.patch.object(service, "wake_time", return_value=None), \
+                mock.patch.object(service.procs, "boot_time", return_value=None), \
+                mock.patch.object(restore, "running_ids", return_value=set()):
+            with self.assertRaises(AssertionError):  # no warning logged
+                with self.assertLogs("iterm-restore", level="WARNING"):
+                    service.status(paths, 2000.0)
+
+    def status_scan(self, snap, config_data):
+        """Run service.status and return the `allow` argument running_ids got (None = no process scan)."""
+        paths = Paths(self.d)
+        atomic_write_json(paths.snapshot, snap)
+        os.environ[config.ENV_VAR] = write_config(self.d, config_data)
+        with mock.patch.object(service.procs, "ps_table", return_value=[]), \
+                mock.patch.object(service, "is_enabled", return_value=True), \
+                mock.patch.object(service, "wake_time", return_value=None), \
+                mock.patch.object(service.procs, "boot_time", return_value=None), \
+                mock.patch.object(restore, "running_ids", return_value=set()) as running:
+            vm = service.status(paths, 2000.0)
+        return running.call_args[1]["allow"], vm
+
+    def test_menu_scans_processes_only_when_commands_can_be_restarted(self):
+        with_cmd = mk_snap(1000, 1, "L", [[generic(["ssh", "h"])]])
+        allow, vm = self.status_scan(with_cmd, {"restore_commands": [["ssh"]]})
+        self.assertIsNotNone(allow)
+        self.assertTrue(vm["restore"]["enabled"])
+        allow, vm = self.status_scan(with_cmd, {"restore_commands": [["make"]]})  # entry gone: nothing to scan for
+        self.assertIsNone(allow)
+        self.assertFalse(vm["restore"]["enabled"])
+        allow, _ = self.status_scan(mk_snap(1000, 1, "L", [[claude("A")]]), {"restore_commands": [["ssh"]]})
+        self.assertIsNone(allow)  # agents only: no scan
+
 
 class TestAppleScript(unittest.TestCase):
     def test_as_quote(self):
