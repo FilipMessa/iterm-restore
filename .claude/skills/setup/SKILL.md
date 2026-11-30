@@ -15,8 +15,7 @@ Ground rules:
 - **Snapshot success** is a `snapshot: N windows,` line in `~/.local/state/iterm-restore/snapshot.log`, no older than 2 minutes (the snapshot runs every 60 s). The status after the comma is one or more of `rotated`, `notified`, `sticky=N`, `written:…` and `held`; any of them is success (`held` keeps the previous snapshot on purpose).
 - **Config check** passes when `/usr/bin/python3 -m json.tool <file>` passes and the output of `./bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json 2>&1` has no `WARNING` line about the config and no failure to run (traceback, command not found). "Is not a valid snapshot" (a missing `snapshot.json`) is fine: config warnings print before it. Judge that output, not the exit code or `restore.log`, which keeps old lines.
 - **Config write**, for every write including a repair: `mkdir -p` the directory, copy an existing file to `<file>.bak-<date>`, write, run the config check. On failure restore the backup and report the error.
-- **Menu bar expected** means `launchctl list` shows `local.iterm-restore.menubar` after a real `./install.sh`. If install reports it skipped the app ("swiftc not found", "not ours", "could not build"), expect two agents instead of three and ignore the menu bar `[dry-run]` lines.
-- **Restore pending**: `--turn-on` loads only the snapshot agent on purpose (the restore agent runs at load and could reopen old sessions), so the restore agent loads at the next login. Until then it is missing from `launchctl list`, its `[dry-run]` lines (they name `local.iterm-restore.restore`) are expected, and `./install.sh` must not be run to force it.
+- **Menu bar expected** means `launchctl list` shows `local.iterm-restore.menubar` after a real `./install.sh`. It is false when install printed a skip ("swiftc not found", "not ours", "could not build"), or when the only `[dry-run]` lines left are the menu bar build (app staging, swiftc, codesign, menubar plist) and the human declined or install just printed "could not build". When false, expect two agents instead of three, ignore those lines, and do not propose the rebuild again this run.
 
 ## 1. Requirements
 
@@ -28,12 +27,12 @@ Done when every row has a verdict (met, optional, warning or blocking) and each 
 
 Probe, in this order:
 
-1. `launchctl print-disabled gui/$(id -u) | grep -E '"local.iterm-restore.[a-z]+" => (disabled|true)'` prints nothing (older macOS prints `true`, newer `disabled`). A disabled label means the human ran `iterm-restore --turn-off`, and `install.sh` skips disabled labels, so the next probe would pass without proving anything. Tell the human it is turned off, offer `./bin/iterm-restore --turn-on`, and run it only after they agree (then see **Restore pending**).
-2. `./install.sh --dry-run` prints no `[dry-run]` lines, apart from those **Menu bar expected** and **Restore pending** explain: it prints one for every action, so none means the symlinks, LaunchAgents and menu bar app are installed and current (also after a `git pull`). Show any other `[dry-run]` lines to the human, naming what would be moved, backed up, reloaded or rebuilt, and ask before running `./install.sh`. The snapshot agent runs at load, so the Automation dialog may pop up during the install; tell the human to click OK right away.
+1. `launchctl print-disabled gui/$(id -u) | grep -E '"local.iterm-restore.[a-z]+" => (disabled|true)'` prints nothing (older macOS prints `true`, newer `disabled`). A disabled label means the human ran `iterm-restore --turn-off`, and `install.sh` skips disabled labels, so the next probe would pass without proving anything. Tell the human it is turned off, offer `./bin/iterm-restore --turn-on`, and run it only after they agree. Then continue with the dry-run below: `--turn-on` marks old sessions as handled, so the restore agent that `./install.sh` loads next does not reopen them.
+2. `./install.sh --dry-run` prints no `[dry-run]` lines, apart from the menu bar lines when **Menu bar expected** is false: it prints one for every action, so none means the symlinks, LaunchAgents and menu bar app are installed and current (also after a `git pull`). Show any other `[dry-run]` lines to the human, naming what would be moved, backed up, reloaded or rebuilt, and ask before running `./install.sh`. The snapshot agent runs at load, so the Automation dialog may pop up during the install; tell the human to click OK right away.
 
-**If the human declines** `--turn-on` or the install, end cleanly: say what stays as it is (the tool stays off, or nothing was installed) and how to continue later (`./bin/iterm-restore --turn-on`, or `/setup` again). Skip steps 3 and 5. An allowlist edit the human asked for can still run as step 4, because the config does not need the install; say it takes effect once the tool is installed and on.
+**If the human declines** `--turn-on` or the install: when an install already works (`ls -l ~/.local/bin/iterm-restore` is a symlink into this checkout and `launchctl list` shows the snapshot agent), say it stays as it is and continue with step 3. Otherwise end cleanly: say what stays as it is (the tool stays off, or nothing is installed) and how to continue later (`./bin/iterm-restore --turn-on`, `./install.sh`, or `/setup` again), and skip steps 3 and 5. An allowlist edit the human asked for can still run as step 4, because the config does not need the install; say it takes effect once the tool is installed and on.
 
-Done when one of these holds: the probe passes, or `./install.sh` ran and a second dry-run shows no other `[dry-run]` lines, or the human declined and that is reported. Remind the human that the installed commands are symlinks into this checkout, so the checkout must stay where it is.
+Done when one of these holds: the probe passes, or `./install.sh` ran and a second dry-run shows no other `[dry-run]` lines, or the human declined and that is reported (with the existing install kept, or the run ended). Remind the human that the installed commands are symlinks into this checkout, so the checkout must stay where it is.
 
 ## 3. Manual steps
 
@@ -77,7 +76,7 @@ Done when one of these holds: the human answered for every candidate and the fil
 
 Probe, all of:
 
-1. `launchctl list | grep iterm-restore` shows the expected agents: snapshot, restore (unless **Restore pending**), and menubar when **Menu bar expected**.
+1. `launchctl list | grep iterm-restore` shows the snapshot and restore agents, plus menubar when **Menu bar expected**.
 2. A snapshot success line exists. Read the counts from its `written:N-agents[,M-commands]` part; on `held` or without `written:`, read them from `snapshot.json`. A new allowlist entry applies from the next snapshot, so wait up to a minute and read the log again before judging `M-commands`.
 3. `./bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json` lists what a restore would open. Plain `--dry-run` reads `previous-session.json` when it exists, so name the file.
 
