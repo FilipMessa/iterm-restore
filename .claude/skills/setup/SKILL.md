@@ -12,14 +12,16 @@ Ground rules:
 
 - The human performs the manual steps in step 3. The agent never writes iTerm2 preferences (`defaults write` included), and config and install changes happen only after the human agrees.
 - Your own environment was fixed when this session started, so read `PATH` the way the human's terminal does: `$SHELL -lic 'echo $PATH; command -v claude codex'`.
-- Call the tools by path: `~/.local/bin/iterm-snapshot` and `~/.local/bin/iterm-restore`, because the session `PATH` may lack `~/.local/bin` on a fresh Mac.
+- Call `~/.local/bin/iterm-restore` by path, because the session `PATH` may lack `~/.local/bin` on a fresh Mac.
+- **Snapshot success** is a `snapshot: N windows,` line in `~/.local/state/iterm-restore/snapshot.log`. The status after the comma is one or more of `rotated`, `notified`, `sticky=N`, `written:…` and `held`; any of them is a successful run (`held` keeps the previous snapshot on purpose).
+- **Config check** has two parts: `/usr/bin/python3 -m json.tool <file>` passes, and the output of `~/.local/bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json 2>&1` holds no `WARNING` line about the config. Judge that output, not the exit code (config warnings print first, and a missing `snapshot.json` exits 2) and not `restore.log` (it keeps old lines).
 - **Menu bar expected** means `~/Library/LaunchAgents/local.iterm-restore.menubar.plist` exists after `install.sh` has run. If it does not (no working toolchain, or a foreign app in the way), exactly two agents load; with it, three.
 
 ## 1. Requirements
 
-Probe: check each row of README **Requirements**, plus that `~/.local/bin` is on the login-shell `PATH`. A missing `swiftc` only skips the menu bar app, and a `~/.local/bin` missing from `PATH` is a warning: the agent calls the tools by full path and the LaunchAgents use absolute paths, so tell the human to add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile and continue. Any other gap blocks: stop and tell the human how to fix it.
+Probe: check each row of README **Requirements**, plus that `~/.local/bin` is on the login-shell `PATH`. The `swiftc` probe is `xcrun --find swiftc` (the same check as `install.sh`); `/usr/bin/swiftc` is always present as a shim, so `command -v swiftc` proves nothing. A missing toolchain only skips the menu bar app, and a `~/.local/bin` missing from `PATH` is a warning: the agent calls the tools by full path and the LaunchAgents use absolute paths, so tell the human to add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile and continue. Any other gap blocks: stop and tell the human how to fix it.
 
-Done when every row is reported met, optional, warning, or blocking.
+Done when every row has a verdict (met, optional, warning or blocking) and each blocking one has been given to the human with its fix.
 
 ## 2. Install
 
@@ -27,7 +29,7 @@ Probe, all of:
 
 - `~/.local/bin/iterm-snapshot` and `~/.local/bin/iterm-restore` are symlinks into this checkout (`ls -l`).
 - `launchctl list | grep iterm-restore` shows `…snapshot` and `…restore`, plus `…menubar` when the menu bar app is expected.
-- `launchctl print-disabled gui/$(id -u) | grep -E '"local.iterm-restore.[a-z]+" => (disabled|true)'` prints nothing (older macOS prints `true`, newer `disabled`). A disabled label means the human ran `iterm-restore --turn-off`, and `install.sh` skips disabled labels, so the other probes can never pass. Tell the human it is turned off, offer `~/.local/bin/iterm-restore --turn-on`, and run it only after they agree. `--turn-on` loads only the snapshot agent on purpose: the restore agent runs at load and could reopen old sessions, so launchd loads it at the next login. Until then, count the restore agent as expected-but-pending in the probes, and do not run `./install.sh` to force it. If the human declines, stop cleanly: say the tool stays off, nothing else will be changed, and `~/.local/bin/iterm-restore --turn-on` turns it on later; skip steps 3 to 5 and end there.
+- `launchctl print-disabled gui/$(id -u) | grep -E '"local.iterm-restore.[a-z]+" => (disabled|true)'` prints nothing (older macOS prints `true`, newer `disabled`). A disabled label means the human ran `iterm-restore --turn-off`, and `install.sh` skips disabled labels, so the other probes can never pass. Tell the human it is turned off, offer `~/.local/bin/iterm-restore --turn-on`, and run it only after they agree. `--turn-on` loads only the snapshot agent on purpose: the restore agent runs at load and could reopen old sessions, so launchd loads it at the next login. Until then, count the restore agent as expected-but-pending in the probes, and do not run `./install.sh` to force it. If the human declines, stop cleanly: say the tool stays off, nothing else will be changed, and `~/.local/bin/iterm-restore --turn-on` turns it on later; skip steps 3 to 5 and end there. The one exception is an allowlist edit the human asked for: do step 4 only, and say it takes effect once the tool is on again.
 
 All three passing means skip to step 3.
 
@@ -38,13 +40,13 @@ Done when the probe passes. The installed commands are symlinks into this checko
 
 ## 3. Manual steps
 
-Probe for Automation: `~/.local/state/iterm-restore/snapshot.log` has a `snapshot: N windows,` line within the last 2 minutes (the snapshot runs every 60 s; the status after the comma, `written:…` or `held`, are both successes), and `health.json` has no `error_code`. `health.json` alone proves nothing, because it also records `ok_at` when iTerm is not running. A pass skips the Automation part.
+Probe for Automation: `~/.local/state/iterm-restore/snapshot.log` has a snapshot success line within the last 2 minutes (the snapshot runs every 60 s), and `health.json` has no `error_code`. `health.json` alone proves nothing, because it also records `ok_at` when iTerm is not running. A pass skips the Automation part.
 
 Guide the human through the **Window restoration policy** and **Grant Automation permission** parts of README **Installation step by step**, one at a time.
 
 - **Window restoration policy.** No preference key reads back reliably, so ask the human whether it is set to "Don't Open Any Windows" and accept their answer. On a re-run, ask once and treat a yes as final.
 - **Automation.** Note the line count of `snapshot.log`, run `launchctl kickstart -k gui/$(id -u)/local.iterm-restore.snapshot`, ask the human to click OK on the dialog, then read only the lines added since. The verdicts:
-  - `snapshot: N windows,` is allowed.
+  - A snapshot success line is allowed.
   - `AppleScript not authorized (-1743)` or `AppleScript failed (code -1743)` is not allowed: follow the README recovery, then kick again.
   - `command timed out` with `AppleScript failed (code None)` means the 20 s AppleScript timeout expired while the dialog waited. Once the human has clicked, kick again.
   - No new line within about a minute usually means iTerm is not running (logged only at debug level); ask the human to open it and kick again.
@@ -53,7 +55,9 @@ Done when the human confirmed the policy and the Automation probe passes.
 
 ## 4. restore_commands
 
-Probe: read `~/.config/iterm-restore/config.json` if it exists (path overridable by `ITERM_RESTORE_CONFIG`) and show the human the current entries. This step has no skip: the human decides whether the list is final.
+Probe: read `~/.config/iterm-restore/config.json` if it exists (path overridable by `ITERM_RESTORE_CONFIG`), show the human the current entries, and run the config check on it. This step has no skip: the human decides whether the list is final.
+
+**A failing check on the existing file** (invalid JSON, an unknown key such as `restore_command`, an invalid entry) would fail again after any merge, so fix it first. Show the human the exact problem and offer a repair: move the entries from a typo key into `restore_commands`, drop invalid entries, or, for unparseable JSON, start fresh from the entries they confirm. Apply it only with their consent. If they decline, leave the file untouched, report the problem, and end step 4 there.
 
 **Explain the risks in plain words before proposing anything:**
 
@@ -70,16 +74,16 @@ Probe: read `~/.config/iterm-restore/config.json` if it exists (path overridable
 
 Propose only commands the config does not already cover and whose argv holds no secrets.
 
-Ask which candidates to allow, or none. Without a config file the feature is off, and "none" with no file leaves it that way. To write: `mkdir -p` the config directory, merge approved entries into the existing file keeping its other entries and keys, then validate in two passes. `/usr/bin/python3 -m json.tool <file>` checks the syntax; `~/.local/bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json` surfaces shape warnings (a typo such as `"restore_command"`) in its output and in `restore.log`. Roll back to the previous content and report the error only when `json.tool` fails or the dry-run prints a config warning. A missing `snapshot.json` (the dry-run exits 2) is not a config failure: skip the dry-run check and say why.
+Ask which candidates to allow, or none. Without a config file the feature is off, and "none" with no file leaves it that way. To write: `mkdir -p` the config directory, copy an existing file to `<file>.bak-<date>`, merge the approved entries into the (repaired) file, then run the config check. If it fails, restore the backup and report the error.
 
-Done when the human has answered for every candidate and the file on disk passes both checks and matches their answer.
+Done when one of these holds: the human has answered for every candidate and the file on disk passes the config check and matches their answer (no file at all, for "none"); or the human declined a repair or change, the file is untouched, and that is reported.
 
 ## 5. Verify and summarize
 
 Probe, all of:
 
 1. `launchctl list | grep iterm-restore` shows the expected agents (two, or three with the menu bar app; the restore agent may still be pending after `--turn-on`).
-2. `tail ~/.local/state/iterm-restore/snapshot.log` shows `written:N-agents[,M-commands]`. A new allowlist entry applies from the next snapshot, so wait up to a minute and read the log again before judging `M-commands`.
+2. `tail ~/.local/state/iterm-restore/snapshot.log` shows a snapshot success line within the last 2 minutes. Read the counts from its `written:N-agents[,M-commands]` part; on `held` or without `written:`, read them from `snapshot.json`. A new allowlist entry applies from the next snapshot, so wait up to a minute and read the log again before judging `M-commands`.
 3. `~/.local/bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json` lists what a restore would open. Plain `--dry-run` reads `previous-session.json` when it exists, so name the file.
 
 Done when all three hold, or each miss is reported with its README **Troubleshooting** entry.
