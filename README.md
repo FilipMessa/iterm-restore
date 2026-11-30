@@ -34,6 +34,9 @@ Then do the two one-time steps the script cannot do for you:
 
 Check it with `iterm-restore --dry-run --ignore-running`. Details for each step are below.
 
+With Claude Code you can instead open this repo and type `/setup`: it runs the install, walks you
+through both steps and helps you build the `restore_commands` allowlist.
+
 ## Requirements
 
 | | |
