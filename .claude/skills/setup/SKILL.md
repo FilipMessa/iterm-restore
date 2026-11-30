@@ -6,24 +6,33 @@ disable-model-invocation: true
 
 Set up iterm-restore on this Mac, working from the repo root. Read `README.md` fully first; it is the source of truth for steps, requirements and the config format, and this skill points into it by section and step name.
 
-Every step opens with a **probe** (a read-only check). When the probe shows the step already holds, say so in one line and move on. That makes a re-run ("add ssh to my allowlist") a short pass that lands on step 4.
+Every step names its **probe** (a read-only check that shows whether the step already holds) and ends on a "Done when". When the probe passes, say so in one line and move on. That makes a re-run ("add ssh to my allowlist") a short pass that lands on step 4.
 
-Ground rules: the human performs the manual steps in step 3, the agent never writes iTerm2 preferences (`defaults write` included), and config and install changes happen only after the human agrees. Your own environment was fixed when this session started, so read `PATH` the way the human's terminal does: `$SHELL -lic 'echo $PATH; command -v claude codex'`.
+Ground rules:
 
-**Menu bar expected** means `swiftc` exists or `~/Applications/iTerm Restore.app` exists. Without it `install.sh` skips the menu bar agent, so exactly two agents load; with it, three.
+- The human performs the manual steps in step 3. The agent never writes iTerm2 preferences (`defaults write` included), and config and install changes happen only after the human agrees.
+- Your own environment was fixed when this session started, so read `PATH` the way the human's terminal does: `$SHELL -lic 'echo $PATH; command -v claude codex'`.
+- Call the tools by path: `~/.local/bin/iterm-snapshot` and `~/.local/bin/iterm-restore`, because the session `PATH` may lack `~/.local/bin` on a fresh Mac.
+- **Menu bar expected** means `~/Library/LaunchAgents/local.iterm-restore.menubar.plist` exists after `install.sh` has run. If it does not (no working toolchain, or a foreign app in the way), exactly two agents load; with it, three.
 
 ## 1. Requirements
 
-Check each row of README **Requirements**, plus that `~/.local/bin` is on the login-shell `PATH`. A missing `swiftc` only skips the menu bar app; any other gap, stop and tell the human how to fix it.
+Probe: check each row of README **Requirements**, plus that `~/.local/bin` is on the login-shell `PATH`. A missing `swiftc` only skips the menu bar app; any other gap, stop and tell the human how to fix it.
 
 Done when every row is reported met, optional, or blocking.
 
 ## 2. Install
 
-Probe: both `~/.local/bin/iterm-snapshot` and `~/.local/bin/iterm-restore` are symlinks into this checkout (`ls -l`), and `launchctl list | grep iterm-restore` shows the expected agents (`…snapshot`, `…restore`, plus `…menubar` when the menu bar app is expected). All present means skip to step 3.
+Probe, all of:
+
+- `~/.local/bin/iterm-snapshot` and `~/.local/bin/iterm-restore` are symlinks into this checkout (`ls -l`).
+- `launchctl list | grep iterm-restore` shows `…snapshot` and `…restore`, plus `…menubar` when the menu bar app is expected.
+- `launchctl print-disabled gui/$(id -u) | grep iterm-restore` shows no label as `disabled`. A disabled label means the human ran `iterm-restore --turn-off`, and `install.sh` skips disabled labels, so the other probes can never pass. Tell the human it is turned off, offer `~/.local/bin/iterm-restore --turn-on`, and run it only after they agree. `--turn-on` loads only the snapshot agent on purpose: the restore agent runs at load and could reopen old sessions, so launchd loads it at the next login. Until then, count the restore agent as expected-but-pending in the probes, and do not run `./install.sh` to force it.
+
+All three passing means skip to step 3.
 
 1. Run `./install.sh --dry-run` and show the human the output, naming anything it would move, back up or rebuild.
-2. After the human says yes, run `./install.sh`.
+2. After the human says yes, run `./install.sh`. The snapshot agent runs at load, so the Automation dialog may pop up during the install; tell the human to click OK right away.
 
 Done when the probe passes. The installed commands are symlinks into this checkout, so tell the human the checkout must stay where it is.
 
@@ -44,7 +53,7 @@ Done when the human confirmed the policy and the Automation probe passes.
 
 ## 4. restore_commands
 
-Read `~/.config/iterm-restore/config.json` if it exists (path overridable by `ITERM_RESTORE_CONFIG`) and show the human the current entries.
+Probe: read `~/.config/iterm-restore/config.json` if it exists (path overridable by `ITERM_RESTORE_CONFIG`) and show the human the current entries. This step has no skip: the human decides whether the list is final.
 
 **Explain the risks in plain words before proposing anything:**
 
@@ -52,23 +61,26 @@ Read `~/.config/iterm-restore/config.json` if it exists (path overridable by `IT
 - Its full command line is stored on disk in the snapshot files, so nothing with a secret in its arguments belongs on the list.
 - An entry is a prefix: `["ssh"]` covers every ssh, `["npm","run","dev"]` covers `npm run dev -- --port 3000`.
 
-**Propose candidates from real data**, shortest argv that names the program:
+**Candidates.** An entry names the launching command with its subcommand when the program is a runner: `["npm","run","dev"]`, `["yarn","dev"]`, `["make","watch"]`, never a bare `["npm"]`, `["node"]` or `["esbuild"]`. Sources:
 
-1. `iterm-snapshot --print`: shell panes with a `fg_command` are running something other than a shell. `fg_argv` appears only for programs already allowlisted.
-2. `~/.local/state/iterm-restore/history/*.json`, same fields, for programs that ran earlier but are not running now.
-3. Programs such as npm rewrite their title, so `fg_command` can show a child (an `esbuild` binary). The useful entry is the foreground child of the pane's login shell. Take the pane's `tty` from the `iterm-snapshot --print` pane, then run `ps -t <tty> -o pid=,ppid=,stat=,args=`: skip `login` and the shell (`-zsh`), and pick the process whose `stat` has `+` and whose `ppid` is the shell's `pid` (`npm run dev`, not the `node` and `esbuild` below it).
+1. A command the human names directly ("add ssh") is a candidate even if it never ran. Check it is a bare program name with its subcommand, say what the prefix covers, and ask for confirmation.
+2. `~/.local/bin/iterm-snapshot --print`: shell panes with a `fg_command` are running something other than a shell. `fg_command` is the last foreground process, so for any program that spawns a child (npm, yarn, make) it shows the child, an `esbuild` binary for instance, and not what the human typed. `fg_argv` appears only for programs already allowlisted.
+3. For a live pane, find the typed command: take the pane's `tty` from the `--print` output, run `ps -t <tty> -o pid=,ppid=,stat=,args=`, skip `login` and the shell (`-zsh`), and pick the process whose `stat` has `+` and whose `ppid` is the shell's `pid` (`npm run dev`, not the `node` and `esbuild` below it).
+4. `~/.local/state/iterm-restore/history/*.json`, same fields, for programs that ran earlier. The process is gone, so `ps` cannot help: map a child path back to the launching command only when that is evident (`node_modules/.bin/vite` or `esbuild` suggests `npm run dev` or `yarn dev`), and otherwise ask the human what they ran in that directory.
 
 Propose only commands the config does not already cover and whose argv holds no secrets.
 
-Ask which candidates to allow, or none. Without a config file the feature is off, and "none" with no file leaves it that way. To write: `mkdir -p` the config directory, merge approved entries into the existing file keeping its other entries and keys, then validate in two passes. `/usr/bin/python3 -m json.tool <file>` checks the syntax; `iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json` surfaces shape warnings (a typo such as `"restore_command"`) in its output and in `restore.log`. If either fails, restore the previous content and report the error.
+Ask which candidates to allow, or none. Without a config file the feature is off, and "none" with no file leaves it that way. To write: `mkdir -p` the config directory, merge approved entries into the existing file keeping its other entries and keys, then validate in two passes. `/usr/bin/python3 -m json.tool <file>` checks the syntax; `~/.local/bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json` surfaces shape warnings (a typo such as `"restore_command"`) in its output and in `restore.log`. If either fails, restore the previous content and report the error.
 
 Done when the human has answered for every candidate and the file on disk passes both checks and matches their answer.
 
 ## 5. Verify and summarize
 
+Probe, all of:
+
 1. `launchctl list | grep iterm-restore` shows the expected agents (two, or three with the menu bar app).
 2. `tail ~/.local/state/iterm-restore/snapshot.log` shows `written:N-agents[,M-commands]`. A new allowlist entry applies from the next snapshot, so wait up to a minute and read the log again before judging `M-commands`.
-3. `iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json` lists what a restore would open. Plain `--dry-run` reads `previous-session.json` when it exists, so name the file.
+3. `~/.local/bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json` lists what a restore would open. Plain `--dry-run` reads `previous-session.json` when it exists, so name the file.
 
 Done when all three hold, or each miss is reported with its README **Troubleshooting** entry.
 

@@ -128,7 +128,7 @@ build_app() {
     run mv "$stage" "$APP_DIR"
 }
 
-if ! command -v swiftc >/dev/null 2>&1; then
+if ! xcrun --find swiftc >/dev/null 2>&1; then
   say "  ! swiftc not found, skipping the menu bar app (install Xcode Command Line Tools and run this again)"
 elif ! ours_or_absent; then
   say "  ! $APP_DIR exists and is not ours, leaving it and skipping the menu bar app"
