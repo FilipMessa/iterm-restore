@@ -37,7 +37,7 @@ Check it with `iterm-restore --dry-run --ignore-running`. Details for each step 
 With Claude Code you can instead open this repo and type `/setup`. It goes through these steps,
 skips the install and permission checks that already pass, and always asks about the restoration
 policy and your `restore_commands`, so you can run it again later, for example to add a command.
-If the tool was turned off, it offers to turn it back on first:
+If the tool was turned off, it offers to turn it back on first (declining keeps it off):
 
 1. Checks the [requirements](#requirements) and that `~/.local/bin` is on your `PATH`.
 2. Runs `./install.sh --dry-run`, shows you the output, and installs after you confirm.
