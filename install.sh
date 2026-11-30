@@ -122,7 +122,7 @@ build_app() {
   local stage="$TMP_DIR/iTerm Restore.app"
   run mkdir -p "$stage/Contents/MacOS" "$HOME/Applications" &&
     run cp "$PROJECT_DIR/menubar/Info.plist" "$stage/Contents/Info.plist" &&
-    run swiftc -O -framework AppKit "$PROJECT_DIR/menubar/main.swift" -o "$stage/Contents/MacOS/iterm-restore-menubar" &&
+    run xcrun swiftc -O -framework AppKit "$PROJECT_DIR/menubar/main.swift" -o "$stage/Contents/MacOS/iterm-restore-menubar" &&
     run codesign --force --sign - "$stage" &&
     run rm -rf "$APP_DIR" &&
     run mv "$stage" "$APP_DIR"
