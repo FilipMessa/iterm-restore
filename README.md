@@ -34,8 +34,18 @@ Then do the two one-time steps the script cannot do for you:
 
 Check it with `iterm-restore --dry-run --ignore-running`. Details for each step are below.
 
-With Claude Code you can instead open this repo and type `/setup`: it runs the install, walks you
-through both steps and helps you build the `restore_commands` allowlist.
+With Claude Code you can instead open this repo and type `/setup`. It goes through these steps and
+skips any that are already done, so you can run it again later, for example to add a command:
+
+1. Checks the [requirements](#requirements) and that `~/.local/bin` is on your `PATH`.
+2. Runs `./install.sh --dry-run`, shows you the output, and installs after you confirm.
+3. Walks you through the two one-time steps above. It never changes iTerm2 settings itself: it asks
+   you about the restoration policy and checks the Automation permission in `snapshot.log`.
+4. Explains [`restore_commands`](#configuration) and its risks, suggests commands you actually run
+   (from current and past snapshots), and adds only the ones you approve to your config.
+5. Verifies the result and shows what a restore would open.
+
+The skill loads only when you type `/setup`, so it takes no context in other sessions.
 
 ## Requirements
 
@@ -152,7 +162,7 @@ through both steps and helps you build the `restore_commands` allowlist.
 6. **Verify that it runs:**
 
    ```sh
-   launchctl list | grep iterm-restore              # three lines: …snapshot, …restore, …menubar
+   launchctl list | grep iterm-restore              # snapshot, restore, menubar (if built)
    tail ~/.local/state/iterm-restore/snapshot.log   # "snapshot: N windows, written:K-agents"
    iterm-restore --list                             # saved snapshots
    iterm-restore --dry-run                          # what would be restored
