@@ -19,24 +19,20 @@ Ground rules:
 
 ## 1. Requirements
 
-Probe: check each row of README **Requirements**, plus that `~/.local/bin` is on the login-shell `PATH`. The `swiftc` probe is `xcrun --find swiftc` (the same check as `install.sh`); `/usr/bin/swiftc` is always present as a shim, so `command -v swiftc` proves nothing. A missing toolchain only skips the menu bar app, and a `~/.local/bin` missing from `PATH` is a warning: the agent calls the tools by full path and the LaunchAgents use absolute paths, so tell the human to add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile and continue. Any other gap blocks: stop and tell the human how to fix it.
+Probe: check each row of README **Requirements**, plus that `~/.local/bin` is on the login-shell `PATH`. The `swiftc` probe is `xcrun --find swiftc` (the same check as `install.sh`); `/usr/bin/swiftc` is always present as a shim, so `command -v swiftc` proves nothing. Without the Command Line Tools `/usr/bin/python3` is a stub too, so the Python row blocks; with Python working but no `xcrun --find swiftc`, only the menu bar app is skipped. A `~/.local/bin` missing from `PATH` is a warning: the agent calls the tools by full path and the LaunchAgents use absolute paths, so tell the human to add `export PATH="$HOME/.local/bin:$PATH"` to their shell profile and continue. Any other gap blocks: stop and tell the human how to fix it.
 
 Done when every row has a verdict (met, optional, warning or blocking) and each blocking one has been given to the human with its fix.
 
 ## 2. Install
 
-Probe, all of:
+Probe, in this order:
 
-- `~/.local/bin/iterm-snapshot` and `~/.local/bin/iterm-restore` are symlinks into this checkout (`ls -l`).
-- `launchctl list | grep iterm-restore` shows `…snapshot` and `…restore`, plus `…menubar` when the menu bar app is expected.
-- `launchctl print-disabled gui/$(id -u) | grep -E '"local.iterm-restore.[a-z]+" => (disabled|true)'` prints nothing (older macOS prints `true`, newer `disabled`). A disabled label means the human ran `iterm-restore --turn-off`, and `install.sh` skips disabled labels, so the other probes can never pass. Tell the human it is turned off, offer `~/.local/bin/iterm-restore --turn-on`, and run it only after they agree. `--turn-on` loads only the snapshot agent on purpose: the restore agent runs at load and could reopen old sessions, so launchd loads it at the next login. Until then, count the restore agent as expected-but-pending in the probes, and do not run `./install.sh` to force it. If the human declines, stop cleanly: say the tool stays off, nothing else will be changed, and `~/.local/bin/iterm-restore --turn-on` turns it on later; skip steps 3 to 5 and end there. The one exception is an allowlist edit the human asked for: do step 4 only, and say it takes effect once the tool is on again.
+1. `launchctl print-disabled gui/$(id -u) | grep -E '"local.iterm-restore.[a-z]+" => (disabled|true)'` prints nothing (older macOS prints `true`, newer `disabled`). A disabled label means the human ran `iterm-restore --turn-off`, and `install.sh` skips disabled labels, so the next probe would pass without proving anything. Tell the human it is turned off, offer `~/.local/bin/iterm-restore --turn-on`, and run it only after they agree. `--turn-on` loads only the snapshot agent on purpose: the restore agent runs at load and could reopen old sessions, so launchd loads it at the next login. Until then, count the restore agent as expected-but-pending in later checks, and do not run `./install.sh` to force it.
+2. `./install.sh --dry-run` prints no `[dry-run]` lines: it prints one for every action, so none means the symlinks, LaunchAgents and menu bar app are installed and current (also after a `git pull`). Show any `[dry-run]` lines to the human, naming what would be moved, backed up, reloaded or rebuilt, and ask before running `./install.sh`. The snapshot agent runs at load, so the Automation dialog may pop up during the install; tell the human to click OK right away.
 
-All three passing means skip to step 3.
+**If the human declines** `--turn-on` or the install, end cleanly: say what stays as it is (the tool stays off, or nothing was installed) and how to continue later (`~/.local/bin/iterm-restore --turn-on`, or `/setup` again). Skip steps 3 and 5. An allowlist edit the human asked for can still run as step 4, because the config does not need the install; say it takes effect once the tool is installed and on.
 
-1. Run `./install.sh --dry-run` and show the human the output, naming anything it would move, back up or rebuild.
-2. After the human says yes, run `./install.sh`. The snapshot agent runs at load, so the Automation dialog may pop up during the install; tell the human to click OK right away.
-
-Done when the probe passes. The installed commands are symlinks into this checkout, so tell the human the checkout must stay where it is.
+Done when one of these holds: the probe passes, or `./install.sh` ran and a second `./install.sh --dry-run` prints no `[dry-run]` lines, or the human declined and that is reported. Remind the human that the installed commands are symlinks into this checkout, so the checkout must stay where it is.
 
 ## 3. Manual steps
 
@@ -44,7 +40,7 @@ Probe for Automation: `~/.local/state/iterm-restore/snapshot.log` has a snapshot
 
 Guide the human through the **Window restoration policy** and **Grant Automation permission** parts of README **Installation step by step**, one at a time.
 
-- **Window restoration policy.** No preference key reads back reliably, so ask the human whether it is set to "Don't Open Any Windows" and accept their answer. On a re-run, ask once and treat a yes as final.
+- **Window restoration policy.** No preference key reads back reliably, so ask the human whether it is set to "Don't Open Any Windows" and accept their answer. Ask once per run and treat a yes as final.
 - **Automation.** Note the line count of `snapshot.log`, run `launchctl kickstart -k gui/$(id -u)/local.iterm-restore.snapshot`, ask the human to click OK on the dialog, then read only the lines added since. The verdicts:
   - A snapshot success line is allowed.
   - `AppleScript not authorized (-1743)` or `AppleScript failed (code -1743)` is not allowed: follow the README recovery, then kick again.
@@ -57,7 +53,9 @@ Done when the human confirmed the policy and the Automation probe passes.
 
 Probe: read `~/.config/iterm-restore/config.json` if it exists (path overridable by `ITERM_RESTORE_CONFIG`), show the human the current entries, and run the config check on it. This step has no skip: the human decides whether the list is final.
 
-**A failing check on the existing file** (invalid JSON, an unknown key such as `restore_command`, an invalid entry) would fail again after any merge, so fix it first. Show the human the exact problem and offer a repair: move the entries from a typo key into `restore_commands`, drop invalid entries, or, for unparseable JSON, start fresh from the entries they confirm. Apply it only with their consent. If they decline, leave the file untouched, report the problem, and end step 4 there.
+**A failing check on the existing file** (invalid JSON, an unknown key such as `restore_command`, an invalid entry) would fail again after any merge, so fix it first. Show the human the exact problem and offer a repair: move the entries from a typo key into `restore_commands`, drop invalid entries, or, for unparseable JSON, start fresh from the entries they confirm. Apply it only with their consent, and write it right away as its own write plus config check, before any candidate question, so a later answer of "none" keeps the repaired file. If they decline, leave the file untouched, report the problem, and end step 4 there.
+
+**Explain the setting in two or three plain sentences before the risks:** by default only Claude and Codex sessions come back after a restart; programs on this list are also retyped into their pane, in the same directory, after a restart; with no config file the feature is off.
 
 **Explain the risks in plain words before proposing anything:**
 
