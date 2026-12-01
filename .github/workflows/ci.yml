@@ -8,11 +8,16 @@ on:
 permissions:
   contents: read
 
+# macOS runners are scarce: a new push cancels the run still queued for the old commit.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The tool targets the system Python, so test with it rather than a setup-python one.
       - name: Unit tests (system Python)
