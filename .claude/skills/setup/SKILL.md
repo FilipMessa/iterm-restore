@@ -15,7 +15,7 @@ Ground rules:
 - **Snapshot success** is a `snapshot: N windows,` line in `~/.local/state/iterm-restore/snapshot.log`, no older than 2 minutes (the snapshot runs every 60 s). The status after the comma is one or more of `rotated`, `notified`, `sticky=N`, `written:…` and `held`; any of them is success (`held` keeps the previous snapshot on purpose).
 - **Config check** passes when `/usr/bin/python3 -m json.tool <file>` passes and the output of `./bin/iterm-restore --dry-run --ignore-running --from ~/.local/state/iterm-restore/snapshot.json 2>&1` has no `WARNING` line about the config and no failure to run (traceback, command not found). "Is not a valid snapshot" (a missing `snapshot.json`) is fine: config warnings print before it. Judge that output, not the exit code or `restore.log`, which keeps old lines.
 - **Config write**, for every write including a repair: `mkdir -p` the directory, copy an existing file to `<file>.bak-<date>`, write, run the config check. On failure restore the backup and report the error.
-- **Menu bar expected** means `launchctl list` shows `local.iterm-restore.menubar` after a real `./install.sh`. It is false when install printed a skip ("swiftc not found", "not ours", "could not build"), or when the only `[dry-run]` lines left are the menu bar build (app staging, swiftc, codesign, menubar plist) and the human declined or install just printed "could not build". When false, expect two agents instead of three, ignore those lines, and do not propose the rebuild again this run.
+- **Menu bar expected** means `launchctl list` shows `local.iterm-restore.menubar` after a real `./install.sh`. It is false when install printed a skip ("swiftc not found", "not ours", "could not build"), or when the only `[dry-run]` lines left are the menu bar app (any line naming `iTerm Restore.app`, `swiftc`, `codesign` or `local.iterm-restore.menubar`, such as staging, `rm -rf`, `mv` and `bootout`) and the human declined or install just printed "could not build". When false, expect two agents instead of three, ignore those lines, and do not propose the rebuild again this run.
 
 ## 1. Requirements
 
@@ -40,14 +40,14 @@ Probe for Automation: a snapshot success line exists and `health.json` has no `e
 
 Guide the human through the **Window restoration policy** and **Grant Automation permission** parts of README **Installation step by step**, one at a time.
 
-- **Window restoration policy.** No preference key reads back reliably, so ask the human whether it is set to "Don't Open Any Windows" and accept their answer. Ask once per run and treat a yes as final.
+- **Window restoration policy.** No preference key reads back reliably, so ask the human whether it is set to "Don't Open Any Windows" and accept their answer. Ask once per run and treat a yes as final. On "no", point them to that README part and ask again once; on "later", note it as open in the summary and go on.
 - **Automation.** Note the line count of `snapshot.log`, run `launchctl kickstart -k gui/$(id -u)/local.iterm-restore.snapshot`, ask the human to click OK on the dialog, then read only the lines added since. The verdicts:
   - A snapshot success line is allowed.
   - `AppleScript not authorized (-1743)` or `AppleScript failed (code -1743)` is not allowed: follow the README recovery, then kick again.
   - `command timed out` with `AppleScript failed (code None)` means the 20 s AppleScript timeout expired while the dialog waited. Once the human has clicked, kick again.
   - No new line within about a minute usually means iTerm is not running (logged only at debug level); ask the human to open it and kick again.
 
-Done when the human confirmed the policy and the Automation probe passes.
+Done when the policy is confirmed or noted as open, and the Automation probe passes.
 
 ## 4. restore_commands
 
@@ -61,7 +61,7 @@ Probe: read `~/.config/iterm-restore/config.json` if it exists (path overridable
 - Its full command line is stored on disk in the snapshot files, so nothing with a secret in its arguments belongs on the list.
 - An entry is a prefix: `["ssh"]` covers every ssh, `["npm","run","dev"]` covers `npm run dev -- --port 3000`.
 
-**Candidates.** An entry names the launching command with its subcommand when the program is a runner: `["npm","run","dev"]`, `["yarn","dev"]`, `["make","watch"]`, never a bare `["npm"]`, `["node"]` or `["esbuild"]`. Sources:
+**Candidates.** An entry names the launching command with its subcommand when the program is a runner: `["npm","run","dev"]`, `["yarn","dev"]`, `["make","watch"]`, never a bare `["npm"]`, `["node"]` or `["esbuild"]`. The first token is a bare program name, never a path: `["ssh"]`, not `["/usr/bin/ssh"]` (the config drops path entries). Sources:
 
 1. A command the human names directly ("add ssh") is a candidate even if it never ran. A plain program such as `ssh` can be just its name. Say what the prefix covers and ask for confirmation. An entry that has not run yet shows nothing in `snapshot.log` or the dry-run until it runs in a pane; that is expected, not a failure.
 2. `~/.local/state/iterm-restore/snapshot.json` (read the file; `iterm-snapshot --print` runs osascript from the agent's own process, which can raise a second Automation prompt): shell panes with a `fg_command` are running something other than a shell. `fg_command` is the last foreground process, so for any program that spawns a child (npm, yarn, make) it shows the child, an `esbuild` binary for instance, and not what the human typed. `fg_argv` appears only for programs already allowlisted.
