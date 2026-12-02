@@ -40,7 +40,7 @@ Probe for Automation: a snapshot success line exists and `health.json` has no `e
 
 Guide the human through the **Window restoration policy** and **Grant Automation permission** parts of README **Installation step by step**, one at a time.
 
-- **Window restoration policy.** No preference key reads back reliably, so ask the human whether it is set to "Don't Open Any Windows" and accept their answer. Ask once per run and treat a yes as final. On "no", point them to that README part and ask again once; on "later", note it as open in the summary and go on.
+- **Window restoration policy.** Probe: `defaults read com.googlecode.iterm2 OpenNoWindowsAtStartup` prints `1` ("Don't Open Any Windows"); say so in one line and move on. Any other output (`0`, or an error because the key is missing) means the policy is not set: iTerm then reopens its own windows after a restart, and the human gets every window twice (plain shells from iTerm next to the full windows from iterm-restore). Point the human to that README part, which has both the Settings path and the `defaults` commands for them to run, then probe again. Ask at most twice per run; on "later", note it as open in the summary and go on.
 - **Automation.** Note the line count of `snapshot.log`, run `launchctl kickstart -k gui/$(id -u)/local.iterm-restore.snapshot`, ask the human to click OK on the dialog, then read only the lines added since. The verdicts:
   - A snapshot success line is allowed.
   - `AppleScript not authorized (-1743)` or `AppleScript failed (code -1743)` is not allowed: follow the README recovery, then kick again.

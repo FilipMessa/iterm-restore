@@ -35,15 +35,17 @@ Then do the two one-time steps the script cannot do for you:
 Check it with `iterm-restore --dry-run --ignore-running`. Details for each step are below.
 
 With Claude Code you can instead open this repo and type `/setup`. It walks through the install and
-both one-time steps, skips the checks that already pass, asks about the restoration policy and your
-`restore_commands`, and can repair a broken config, so you can run it again later to add a command.
+both one-time steps, skips the checks that already pass, checks the restoration policy, asks
+about your `restore_commands`, and can repair a broken config, so you can run it again later to add
+a command.
 It offers to turn the tool back on if it was turned off. If you decline a step that is still
 needed, it ends the run, except for an allowlist edit you asked for.
 
 1. Checks the [requirements](#requirements) and that `~/.local/bin` is on your `PATH`.
 2. Runs `./install.sh --dry-run`, shows you the output, and installs after you confirm.
-3. Walks you through the two one-time steps above. It never changes iTerm2 settings itself: it asks
-   you about the restoration policy and checks the Automation permission in `snapshot.log`.
+3. Walks you through the two one-time steps above. It never changes iTerm2 settings itself: it reads
+   the restoration policy (`OpenNoWindowsAtStartup`), asks you to set it if it is not set, and
+   checks the Automation permission in `snapshot.log`.
 4. Explains [`restore_commands`](#configuration) and its risks, suggests commands you actually run
    (from current and past snapshots), and adds only the ones you approve to your config.
 5. Verifies the result and shows what a restore would open.
@@ -124,6 +126,30 @@ The skill loads only when you type `/setup`, so it takes no context in other ses
    iTerm2 → Settings → General → Startup → **Window restoration policy** →
    **"Don't Open Any Windows"**. Otherwise iTerm opens its own restored windows and you get
    duplicate tabs.
+
+   iTerm's own restoration brings back only the skeleton after a restart: windows, tabs and each
+   tab's directory, with a fresh empty shell. Programs that were running (Claude, Codex, `npm run
+   dev`) do not come back, because the restart ended them. That is the part iterm-restore adds, so
+   with both turned on you get every window twice.
+
+   To check the setting from a terminal (`1` means "Don't Open Any Windows"; an error or `0` means
+   it is not set):
+
+   ```sh
+   defaults read com.googlecode.iterm2 OpenNoWindowsAtStartup
+   ```
+
+   You can also set it from a terminal. Back up the preferences first:
+
+   ```sh
+   defaults export com.googlecode.iterm2 ~/iterm2-prefs-backup.plist
+   defaults write com.googlecode.iterm2 OpenNoWindowsAtStartup -bool true
+   defaults write com.googlecode.iterm2 OpenArrangementAtStartup -bool false
+   ```
+
+   If iTerm is running, open Settings → General → Startup afterwards and confirm that the menu
+   shows "Don't Open Any Windows"; if not, pick it there. To undo, quit iTerm and run
+   `defaults import com.googlecode.iterm2 ~/iterm2-prefs-backup.plist`.
 
 3. **Preview what the install will do:**
 
@@ -324,7 +350,14 @@ State lives in `~/.local/state/iterm-restore/`:
   `launchctl print gui/$(id -u)/local.iterm-restore.snapshot | grep -E 'state|last exit'`.
 - **Nothing opened after a restart:** run `tail ~/.local/state/iterm-restore/restore.log`. The reason
   is logged (for example "snapshot is newer than boot"). Restore manually with `iterm-restore`.
-- **Duplicate windows opened:** check the Window restoration policy (step 2 of the installation).
+- **Duplicate windows opened:** iTerm restored its own windows next to the ones iterm-restore
+  opened. You recognize them by plain shells in the same directories as your restored tabs, often
+  in smaller windows. `restore.log` then lists only the tabs from the snapshot, while the next
+  `snapshot.log` line reports more windows. Check the Window restoration policy with
+  `defaults read com.googlecode.iterm2 OpenNoWindowsAtStartup` and set it as in step 2 of the
+  installation. `NoSyncIgnoreSystemWindowRestoration = 1` in iTerm's preferences means iTerm
+  restores windows even when macOS window restoration is off, so the macOS setting does not help.
+  The extra windows run nothing and can be closed.
 - **Codex opened the picker instead of the conversation:** the ID could not be determined with
   confidence (`confidence: low` in the snapshot). To make it reliable, start Codex as
   `codex resume <id>`, or wait until Codex writes its logs.
